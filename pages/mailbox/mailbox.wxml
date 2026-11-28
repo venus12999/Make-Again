@@ -1,0 +1,60 @@
+<!-- 我的信箱 · D-084 从 zip2 HTML 原型移植 -->
+<view class="mb-root">
+  <!-- HOME：邮筒 -->
+  <view wx:if="{{view === 'home'}}" class="mb-home">
+    <view class="mb-brand">Make Again · POST</view>
+    <view class="mb-mailbox" bindtap="openBox" animation="{{doorAnim}}">
+      <image class="mb-shell" src="/assets/mailbox/shellW.webp" mode="widthFix"/>
+      <image class="mb-door" src="/assets/mailbox/doorW.webp" mode="widthFix"/>
+      <image class="mb-slot" src="/assets/mailbox/pocket.webp" mode="widthFix"/>
+      <view wx:if="{{unread > 0}}" class="mb-badge">{{unread}}</view>
+    </view>
+    <view class="mb-hint">轻点信箱</view>
+    <view wx:if="{{sentCount > 0}}" class="mb-sent-hint">已寄出 {{sentCount}} 封</view>
+  </view>
+
+  <!-- STACK：信堆 -->
+  <view wx:if="{{view === 'stack'}}" class="mb-stack" animation="{{stackAnim}}">
+    <view class="mb-top"><view class="mb-back" bindtap="closeBox">‹ 返回</view><text class="mb-title">收件箱 · {{letters.length}}封</text></view>
+    <view class="mb-pile">
+      <view wx:for="{{letters}}" wx:key="id" class="mb-letter {{item.read ? '' : 'mb-new'}}"
+            style="top:{{index * 14}}rpx; transform:rotate({{(index - 2) * 3}}deg); z-index:{{index}}"
+            data-idx="{{index}}" bindtap="openLetter">
+        <view class="mb-stamp"><image src="/assets/mailbox/stamp0.webp" mode="widthFix"/></view>
+        <text class="mb-letter-from">{{item.from}}</text>
+        <text class="mb-letter-date">{{item.date}}</text>
+        <view wx:if="{{!item.read}}" class="mb-dot"></view>
+      </view>
+    </view>
+    <view class="mb-flip-hint">上滑翻信 · 点开阅读</view>
+  </view>
+
+  <!-- READ：读信 -->
+  <view wx:if="{{view === 'read' && letter}}" class="mb-read">
+    <view class="mb-top"><view class="mb-back" bindtap="closeLetter">‹ 收起</view><text class="mb-title">{{letter.from}}</text></view>
+    <view class="mb-paper" animation="{{paperAnim}}">
+      <image class="mb-paper-bg" src="/assets/mailbox/paper0.webp" mode="widthFix"/>
+      <view class="mb-paper-inner">
+        <text class="mb-salute">{{letter.to}}：</text>
+        <scroll-view scroll-y class="mb-body-scroll"><text class="mb-body-text" selectable>{{typed}}</text></scroll-view>
+        <text class="mb-sign">{{letter.from}}</text>
+        <text class="mb-date">{{letter.date}}</text>
+      </view>
+    </view>
+    <button class="mb-reply" bindtap="reply">回信 ›</button>
+  </view>
+
+  <!-- COMPOSE：回信 -->
+  <view wx:if="{{view === 'compose'}}" class="mb-compose">
+    <view class="mb-top"><view class="mb-back" bindtap="closeLetter">‹ 取消</view><text class="mb-title">写一封信</text></view>
+    <view class="mb-form">
+      <view class="mb-row"><text class="mb-label">收信人</text><input class="mb-input" value="{{to}}" data-k="to" bindinput="onField" placeholder="给你"/></view>
+      <view class="mb-row"><text class="mb-label">署名</text><input class="mb-input" value="{{from}}" data-k="from" bindinput="onField" placeholder="MAKE AGAIN"/></view>
+      <view class="mb-row"><text class="mb-label">问候</text><input class="mb-input" value="{{greeting}}" data-k="greeting" bindinput="onField" placeholder="亲爱的你"/></view>
+      <textarea class="mb-textarea" value="{{body}}" data-k="body" bindinput="onField" placeholder="想说的话…" maxlength="600"/>
+      <view class="mb-seal" animation="{{sealAnim}}"><image src="/assets/mailbox/seal0.webp" mode="widthFix"/></view>
+    </view>
+    <button class="mb-send" bindtap="send" animation="{{flyAnim}}" disabled="{{busy || !body}}">贴上封条 · 寄出</button>
+  </view>
+</view>
+

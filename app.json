@@ -6,6 +6,7 @@
     "pages/collection/collection",
     "pages/profile/profile",
     "pages/letter/letter",
+    "pages/mailbox/mailbox",
     "pages/profile/edit",
     "pages/privacy/privacy"
   ],

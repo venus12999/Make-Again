@@ -26,6 +26,7 @@
   </view>
   <block wx:else>
     <button class="board-back" bindtap="backToBoard"><text class="board-back-arrow">‹</text>洞洞板</button>
+    <view wx:if="{{active === 'letters'}}" class="surface mailbox-entry" bindtap="openMailbox"><view class="mb-entry-icon">✉</view><view class="mb-entry-text"><text class="mb-entry-title">我的信箱</text><text class="mb-entry-sub">收到的信与寄出的回信</text></view><text class="mb-entry-arrow">›</text></view>
     <view wx:if="{{active === 'letters' && items.length}}" class="surface letter-list"><t-cell class="letter-card" wx:for="{{items}}" wx:key="id" title="主创的信" description="{{item.subtitle}}" left-icon="mail" arrow hover bind:click="readLetter"/></view>
     <view wx:else class="empty-state"><text class="empty-title">{{emptyTitle}}</text><text class="empty-description">{{emptyDescription}}</text></view>
   </block>

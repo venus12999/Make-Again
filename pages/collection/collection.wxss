@@ -66,3 +66,11 @@
 .empty-state { display: flex; flex-direction: column; align-items: center; gap: 14rpx; padding: 120rpx 60rpx; text-align: center; }
 .empty-title { font-size: 30rpx; color: #7A6A89; font-weight: 500; }
 .empty-description { font-size: 24rpx; color: #A79AAF; line-height: 1.8; }
+
+/* 我的信箱入口 D-084 */
+.mailbox-entry { display: flex; align-items: center; gap: 22rpx; padding: 28rpx 30rpx; margin-bottom: 20rpx; }
+.mb-entry-icon { width: 76rpx; height: 76rpx; flex: none; border-radius: 22rpx; display: flex; align-items: center; justify-content: center; font-size: 40rpx; color: #fff; background: linear-gradient(145deg,#B69ACB,#9580B0); box-shadow: 0 8rpx 20rpx rgba(129,114,143,.28); }
+.mb-entry-text { flex: 1; display: flex; flex-direction: column; gap: 6rpx; }
+.mb-entry-title { font-size: 28rpx; color: #4A3C57; font-weight: 500; }
+.mb-entry-sub { font-size: 22rpx; color: #9A8AAE; }
+.mb-entry-arrow { font-size: 40rpx; color: #A99ABC; }

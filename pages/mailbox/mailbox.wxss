@@ -1,0 +1,47 @@
+/* 我的信箱 · D-084（视觉参考 zip2 前端原型） */
+.mb-root { position: relative; width: 100vw; height: 100vh; overflow: hidden; background: linear-gradient(165deg, #F6F1FA 0%, #EDE5F4 55%, #E3D8EE 100%); box-sizing: border-box; }
+.mb-brand { padding: 56rpx 0 0; text-align: center; font-size: 24rpx; letter-spacing: 4rpx; color: #8A76A0; }
+.mb-home { display: flex; flex-direction: column; align-items: center; padding-top: 120rpx; }
+.mb-mailbox { position: relative; width: 560rpx; margin-top: 80rpx; }
+.mb-shell, .mb-door, .mb-slot { width: 100%; display: block; }
+.mb-shell { filter: drop-shadow(0 24rpx 40rpx rgba(90,70,120,.22)); }
+.mb-door { position: absolute; left: 0; top: 0; transform-origin: 20% 50%; }
+.mb-slot { position: absolute; left: 18%; top: 18%; width: 64%; }
+.mb-badge { position: absolute; right: 28rpx; top: 40rpx; min-width: 44rpx; height: 44rpx; line-height: 44rpx; text-align: center; border-radius: 50%; background: #B69ACB; color: #fff; font-size: 22rpx; }
+.mb-hint { margin-top: 60rpx; color: #7D6B8C; font-size: 26rpx; letter-spacing: 6rpx; animation: mbPulse 2.2s ease-in-out infinite; }
+.mb-sent-hint { margin-top: 20rpx; color: #9A8AAE; font-size: 22rpx; }
+@keyframes mbPulse { 0%,100% { opacity: .5 } 50% { opacity: 1 } }
+
+.mb-top { display: flex; align-items: center; justify-content: space-between; padding: 70rpx 40rpx 20rpx; }
+.mb-back { font-size: 28rpx; color: #7D6B8C; }
+.mb-title { font-size: 28rpx; color: #65516F; font-weight: 500; }
+.mb-stack { padding: 0 40rpx; }
+.mb-pile { position: relative; height: 900rpx; margin-top: 60rpx; }
+.mb-letter { position: absolute; left: 40rpx; width: 560rpx; height: 220rpx; background: #FFFDF9; border-radius: 14rpx; box-shadow: 0 10rpx 30rpx rgba(90,70,120,.18); padding: 28rpx; box-sizing: border-box; transition: transform .2s; }
+.mb-letter.mb-new { border-left: 8rpx solid #B69ACB; }
+.mb-stamp { position: absolute; right: 24rpx; top: 24rpx; width: 80rpx; }
+.mb-stamp image { width: 100%; }
+.mb-letter-from { display: block; font-size: 30rpx; color: #4A3C57; font-weight: 500; }
+.mb-letter-date { display: block; margin-top: 12rpx; font-size: 22rpx; color: #9A8AAE; }
+.mb-dot { position: absolute; right: 24rpx; bottom: 24rpx; width: 16rpx; height: 16rpx; border-radius: 50%; background: #B69ACB; }
+.mb-flip-hint { text-align: center; color: #9A8AAE; font-size: 22rpx; margin-top: 20rpx; }
+
+.mb-read, .mb-compose { padding: 0 36rpx; }
+.mb-paper { position: relative; width: 100%; margin-top: 20rpx; }
+.mb-paper-bg { width: 100%; display: block; filter: drop-shadow(0 16rpx 30rpx rgba(90,70,120,.16)); }
+.mb-paper-inner { position: absolute; left: 8%; right: 8%; top: 12%; bottom: 12%; display: flex; flex-direction: column; }
+.mb-salute { font-size: 28rpx; color: #5A4A68; }
+.mb-body-scroll { flex: 1; margin-top: 20rpx; }
+.mb-body-text { font-size: 27rpx; line-height: 1.9; color: #4A3C57; white-space: pre-wrap; }
+.mb-sign { text-align: right; font-size: 25rpx; color: #6B5A7A; margin-top: 16rpx; }
+.mb-date { text-align: right; font-size: 21rpx; color: #9A8AAE; margin-top: 8rpx; }
+.mb-reply, .mb-send { margin-top: 40rpx; background: #B69ACB; color: #fff; border-radius: 44rpx; font-size: 28rpx; height: 88rpx; line-height: 88rpx; }
+.mb-send { margin-bottom: 60rpx; }
+
+.mb-form { margin-top: 20rpx; background: rgba(255,255,255,.7); border-radius: 24rpx; padding: 28rpx; }
+.mb-row { display: flex; align-items: center; margin-bottom: 20rpx; }
+.mb-label { width: 130rpx; font-size: 25rpx; color: #7D6B8C; }
+.mb-input { flex: 1; font-size: 26rpx; color: #4A3C57; border-bottom: 1rpx solid rgba(129,114,143,.2); padding: 12rpx 0; }
+.mb-textarea { width: 100%; height: 320rpx; margin-top: 16rpx; font-size: 26rpx; line-height: 1.8; color: #4A3C57; background: rgba(255,255,255,.6); border-radius: 16rpx; padding: 20rpx; box-sizing: border-box; }
+.mb-seal { width: 110rpx; margin: 24rpx auto 0; }
+.mb-seal image { width: 100%; }

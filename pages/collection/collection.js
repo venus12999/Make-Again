@@ -46,6 +46,7 @@ Page({
     } catch (error) { this.setData({ items: [], error: error.message }) }
   },
   readLetter() { wx.navigateTo({ url: '/pages/letter/letter' }) },
+  openMailbox() { wx.navigateTo({ url: '/pages/mailbox/mailbox' }) },
   startChat() {
     if (this.data.openingChat) return
     this.setData({ openingChat: true })
