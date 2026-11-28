@@ -105,8 +105,15 @@ def save_crisis_event(event: dict, db=None) -> str:
     return event_id
 
 
-def update_event_state(user_id: str, event_ref: str, state: str, extra: dict | None = None) -> int:
+def update_event_state(user_id: str, event_ref: str, state: str, extra: dict | None = None, db=None) -> int:
     """确认轮回写：把 crisis_flow 的确认结果落到 crisis_events，返回受影响行数。
+
+    任务 B（可选尾参 ``db``）：HTTP 端点把 SecureRoute 的请求会话传进来，则定位查询与
+    UPDATE 全部走该会话，只 ``flush()`` 不 ``commit()``——真提交由 SecureRoute 在请求末
+    ``db.finish()`` 完成。这样避免独立会话在非 remote 的 POST 路由里和 SecureRoute 持有的
+    ``BEGIN IMMEDIATE`` 抢 SQLite 写锁（已复现 ``database is locked`` → rowcount=0 静默丢库）。
+    不传 ``db`` 时保留原独立会话 + ``commit()`` + ``close()`` 行为：CLI / Worker / 既有测试
+    路径逐字节不变。
 
     定位口径（R3）：
       主定位 = ``user_id + event_ref`` 直接命中 DB 主键 ``id``。依据：
@@ -122,8 +129,9 @@ def update_event_state(user_id: str, event_ref: str, state: str, extra: dict | N
     无对应列（models.py 不在 R3 写作用域），不写库；它们仍保留在 crisis_flow 内存
     事件与 confirm_crisis 返回 dict 中——这是诚实边界，不伪造 DB 列。
 
-    独立会话真提交（同 save_crisis_event，绕开 managed session 只 flush 的坑）；
-    失败 swallow 并返回 0，调用方 confirm_crisis 的确认话术不受影响。
+    不传 db 时独立会话真提交（同 save_crisis_event，绕开 managed session 只 flush 的坑）；
+    传 db 时复用请求会话、只 flush，由 SecureRoute 统一提交。失败 swallow 并返回 0，
+    调用方 confirm_crisis 的确认话术不受影响。
     """
     from memory.models import CrisisEvent
 
@@ -134,7 +142,8 @@ def update_event_state(user_id: str, event_ref: str, state: str, extra: dict | N
     if extra and "review_required" in extra:
         values["review_required"] = bool(extra["review_required"])
 
-    d = _RawSessionLocal()
+    own_session = db is None
+    d = db if not own_session else _RawSessionLocal()
     try:
         target_id: str | None = None
         if ref:
@@ -160,14 +169,20 @@ def update_event_state(user_id: str, event_ref: str, state: str, extra: dict | N
             .where(table.c.user_id == uid, table.c.id == target_id)
             .values(**values)
         )
-        d.commit()  # 独立会话真提交，不用调用方的 managed session
+        if own_session:
+            d.commit()  # 独立会话真提交（CLI / Worker / 既有测试路径，逐字节不变）
+        else:
+            d.flush()  # 请求会话只 flush；SecureRoute 请求末 db.finish() 真提交
         return int(result.rowcount or 0)
     except Exception as exc:  # 回写是增强，不能挡确认轮话术
+        # 两种会话都要把失败事务清掉，否则请求会话的后续 flush 会撞 PendingRollbackError。
+        # 请求会话 rollback 只回滚本端点内的写（本端点无其他业务写），幂等回执不受影响。
         d.rollback()
         logger.warning("crisis event state writeback failed (non-blocking): %s", exc)
         return 0
     finally:
-        d.close()
+        if own_session:
+            d.close()
 
 
 def list_crisis_events(db, user_id: str, limit: int = 100, state: str | None = None) -> list[dict]:
