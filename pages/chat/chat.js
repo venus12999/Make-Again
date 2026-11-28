@@ -3,6 +3,7 @@ function clockOf(t) { const d = new Date(t || Date.now()); return ('0' + d.getHo
 // 只有 1–3 个表情（没有别的字）时，按大表情贴纸显示
 function isSticker(text) { if (!text) return false; const t = String(text).trim(); if (!t || /[\w\u4e00-\u9fa5]/.test(t)) return false; const n = Array.from(t.replace(/[\uFE0F\u200D\s]/g, '')).length; return n >= 1 && n <= 3 }
 const { showError, formatTime } = require('../../utils/ui')
+const theme = require('../../utils/theme-store')
 Page({
   data: {
     hasGuest: false, messages: [], draft: '', canSend: false, saving: false, scrollTarget: '', keyboardHeight: 0,
@@ -10,13 +11,15 @@ Page({
     recording: false, authorizing: false, cancelRecording: false,
     recordSeconds: 0, pendingAudio: null, playingId: '', audioSaving: false, dateLabel: '',
     reactFor: '', emojiOpen: false,
+    dark: theme.isDark(),  // D-086 昼夜主题（跟随时段+手动记住）
     reactionChoices: ['❤️', '🥹', '😂', '😮', '🌷', '👍'],
     emojiChoices: ['🥹', '❤️', '🌷', '✨', '😊', '😭', '🫶', '🤍', '🌙', '☁️', '🍃', '🕯️', '📮', '💌', '🫂', '😌']
   },
+  toggleTheme() { this.setData({ dark: theme.toggle() === 'dark' }) },
   onShow() {
     this._active = true
     getApp().globalData.pendingChatGuide = false
-    this.setData({ keyboardHeight: 0 })
+    this.setData({ keyboardHeight: 0, dark: theme.isDark() })
     // 云端模式：后端 AI 回复异步到达后自动刷新消息流（local 模式下 _setRefresh 不存在也无妨）
     if (service._setRefresh) service._setRefresh(() => { if (this._active) this.refresh() })
     this.refresh(true)

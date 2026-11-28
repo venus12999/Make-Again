@@ -90,7 +90,9 @@ function loadPage() {
   const context = {
     Page: value => { page = value }, getApp: () => ({ globalData: {} }),
     setInterval: callback => { intervals.set(1, callback); return 1 }, clearInterval: id => intervals.delete(id),
-    require: name => name.includes('service') ? { sendChatMessage(value) { if (failing) throw new Error('保存失败'); submissions.push(value) } } : { showError: error => toasts.push(error.message), formatTime: () => '' },
+    require: name => name.includes('theme-store') ? { isDark: () => false, toggle: () => 'light' }
+      : name.includes('service') ? { sendChatMessage(value) { if (failing) throw new Error('保存失败'); submissions.push(value) } }
+      : { showError: error => toasts.push(error.message), formatTime: () => '' },
     wx: { authorize: options => { authorization = options }, getRecorderManager: () => recorder, showToast: options => toasts.push(options.title), showModal() {}, getFileSystemManager: () => ({ saveFile: options => { pendingSave = options } }) }
   }
   vm.runInNewContext(fs.readFileSync(require.resolve('../pages/chat/chat.js'), 'utf8'), context)

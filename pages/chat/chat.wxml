@@ -1,4 +1,5 @@
-<view class="chat-screen" style="height: max(180px, calc(100vh - {{keyboardHeight}}px));">
+<view class="chat-screen {{dark ? 'ma-dark' : ''}}" style="height: max(180px, calc(100vh - {{keyboardHeight}}px));">
+  <view class="ma-theme-toggle" bindtap="toggleTheme" aria-label="切换昼夜">{{dark ? '☀' : '☾'}}</view>
   <view wx:if="{{error}}" class="error chat-error"><text>{{error}}</text><button class="chat-text-button" bindtap="retry">重试</button></view>
   <scroll-view wx:if="{{!hasGuest}}" class="consent-scroll" scroll-y enhanced show-scrollbar="{{false}}" enable-flex>
     <view class="consent-content">
