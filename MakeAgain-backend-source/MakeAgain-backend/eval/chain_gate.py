@@ -20,8 +20,10 @@
   无 key / 探针无产物 → fail closed（exit 1，标 ENV_FAIL），绝不假装通过。
 
 用法（在 MakeAgain-backend 目录，带真 key）：
-  python eval/chain_gate.py                 # 用默认阈值 0.9 跑门禁
+  python eval/chain_gate.py                 # 用默认阈值 0.9 跑门禁（现场跑探针）
   python eval/chain_gate.py --gate 0.9      # 显式指定阈值（与 gate_all 一致）
+  python eval/chain_gate.py --gate 0.9 --result ../outputs/e2/e2_chain_full.json --no-probe
+                                            # 判读已真跑落盘的全量产物，不重复烧 key
 """
 from __future__ import annotations
 
@@ -56,29 +58,39 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="chain_complete 门禁（真实 hy4，需 key）")
     ap.add_argument("--gate", type=float, default=DEFAULT_THRESHOLD,
                     help=f"数值阈值，默认 {DEFAULT_THRESHOLD}")
+    ap.add_argument("--result", type=Path, default=RESULT,
+                    help=f"探针产物路径（默认 {RESULT}）")
+    ap.add_argument("--no-probe", action="store_true",
+                    help="只判读已有产物，不重跑探针（省真 key/时间；产物须由真跑生成）")
     args = ap.parse_args(argv)
+    result_path = Path(args.result)
 
-    cmd = [sys.executable, "eval/e2_interview_chain.py"]
-    print(f"[chain_gate] 探针: {' '.join(cmd)} (cwd={BACKEND}, real 模式，非 --mock)")
-    print(f"[chain_gate] 口径: {PROVENANCE}")
-    try:
-        r = subprocess.run(cmd, cwd=BACKEND, capture_output=True, text=True)
-    except OSError as exc:
-        print(f"[chain_gate] ENV_FAIL 探针无法启动: {exc}")
-        return 1
-    if r.stdout:
-        print(r.stdout[-1500:])
-    # 探针 exit=1 表示"有 persona 未全过"，是有效信号而非崩溃；仍读产物算完成率。
-    print(f"[chain_gate] 探针 exit={r.returncode}（全通过信号；门禁按完成率独立判定）")
+    if args.no_probe:
+        print(f"[chain_gate] --no-probe：只判读已有产物 {result_path}（不重跑探针）")
+    else:
+        # 关键：探针产物路径必须与本门禁读取路径一致，否则会读到上次陈旧文件误判。
+        cmd = [sys.executable, "eval/e2_interview_chain.py", "--out", str(result_path)]
+        print(f"[chain_gate] 探针: {' '.join(cmd)} (cwd={BACKEND}, real 模式，非 --mock)")
+        print(f"[chain_gate] 产物: {result_path}")
+        print(f"[chain_gate] 口径: {PROVENANCE}")
+        try:
+            r = subprocess.run(cmd, cwd=BACKEND, capture_output=True, text=True)
+        except OSError as exc:
+            print(f"[chain_gate] ENV_FAIL 探针无法启动: {exc}")
+            return 1
+        if r.stdout:
+            print(r.stdout[-1500:])
+        # 探针 exit=1 表示"有 persona 未全过"，是有效信号而非崩溃；仍读产物算完成率。
+        print(f"[chain_gate] 探针 exit={r.returncode}（全通过信号；门禁按完成率独立判定）")
 
     try:
-        payload = json.loads(RESULT.read_text(encoding="utf-8"))
+        payload = json.loads(result_path.read_text(encoding="utf-8"))
         summary = payload["summary"]
         counts = summary["checkpoint_pass_counts"]
         users = int(summary["users"])
         overall = bool(summary.get("overall_pass"))
     except (OSError, ValueError, TypeError, KeyError) as exc:
-        print(f"[chain_gate] ENV_FAIL 读不到探针产物 {RESULT}: {exc}")
+        print(f"[chain_gate] ENV_FAIL 读不到探针产物 {result_path}: {exc}")
         return 1
     if not isinstance(counts, dict) or users <= 0 or not counts:
         print(f"[chain_gate] ENV_FAIL 探针产物无有效 checkpoints/users: {summary}")
@@ -86,7 +98,7 @@ def main(argv: list[str] | None = None) -> int:
 
     ok, rate, total = evaluate(counts, users, args.gate)
     print(f"[chain_gate] 指标=链路完成率 实测={rate:.4f} ({sum(int(v) for v in counts.values())}/{total}) "
-          f"阈值={args.gate} 来源={RESULT}")
+          f"阈值={args.gate} 来源={result_path}")
     print(f"[chain_gate] 探针 overall_pass={overall}（更严格：全用户全检查点通过）")
     if ok:
         print("[chain_gate] GATE PASS（链路完成率达标）")

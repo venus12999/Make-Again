@@ -88,6 +88,62 @@ CHECKPOINT_NAMES = (
 )
 
 
+# ---------------------------------------------------------------- 产物写入（异常路径也落盘）
+def _safe_error(exc: BaseException) -> str:
+    """异常摘要：先脱敏已注入的 key 再截断，绝不把明文写进产物/日志。"""
+    text = f"{type(exc).__name__}: {exc}"
+    key = os.environ.get("LLM_API_KEY") or ""
+    if key:
+        text = text.replace(key, "<redacted>")
+    return text[:400]
+
+
+def atomic_write_json(path: Path, payload: dict) -> None:
+    """原子写 JSON：同目录临时文件 + os.replace，避免半截文件或写入中途崩溃丢产物。"""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
+    text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _kou(mode: str) -> str:
+    return ("mock=构造trace验评测结构，非产品行为证据；persona=synthetic-handwritten"
+            if mode == "mock" else "真实 hy4 同步访谈→报告；persona=synthetic-handwritten；key 不入库")
+
+
+def finalize_result(state: dict, mode: str, fault: str | None, run_id: str | None = None) -> dict:
+    """从 results/errors 重算全部字段，保证任何退出路径产物字段齐全（chain_gate 可直接判定）。"""
+    results = list(state.get("results") or [])
+    errors = list(state.get("errors") or [])
+    status = state.get("status") or "COMPLETED"
+    pass_counts = {name: sum(1 for r in results if r["checkpoints"].get(name)) for name in CHECKPOINT_NAMES}
+    overall = (status == "COMPLETED" and bool(results) and not errors
+               and all(bool(r["overall_pass"]) for r in results))
+    return {
+        "tool": "e2_interview_chain", "schema_version": "1.0", "mode": mode, "fault": fault,
+        "run_id": run_id, "status": status, "errors": errors,
+        "口径": _kou(mode),
+        "threshold": {"reasonable_max_turns": REASONABLE_MAX_TURNS,
+                      "filler_soft_limit": FILLER_SOFT_LIMIT,
+                      "personalization_min_anchors": PERSONALIZATION_MIN_ANCHORS},
+        "results": results,
+        "summary": {
+            "users": len(results),
+            "checkpoint_pass_counts": pass_counts,
+            "soft_warning_users": sum(1 for r in results if r["evidence"]["soft_warnings"]),
+            "overall_pass": overall,
+            "exit_code": 0 if overall else 1,
+        },
+    }
+
+
+def empty_result(mode: str, fault: str | None, run_id: str | None = None) -> dict:
+    """尚未跑任何 persona 时的完整骨架（status=FATAL，users=0，summary 字段齐全）。"""
+    return finalize_result({"results": [], "errors": [], "status": "FATAL"}, mode, fault, run_id)
+
+
 # ---------------------------------------------------------------- 数据 / 工具
 def load_batch(path: Path = DEFAULT_BATCH) -> list[dict]:
     """读批次。每条 item 的 persona 段才是链路输入；source_id 必须可追溯。"""
@@ -360,16 +416,32 @@ def real_trace(item: dict, db, client) -> dict:
 
 # ---------------------------------------------------------------- 编排
 def run(items: list[dict], mode: str = "mock", fault: str | None = None,
-        limit: int = 0) -> dict:
-    """跑 E2，返回结构化结果。mode=mock 不碰 key/网络；mode=real 现场生成报告。"""
+        limit: int = 0, progress_path: Path | None = None,
+        run_id: str | None = None) -> dict:
+    """跑 E2，返回结构化结果。mode=mock 不碰 key/网络；mode=real 现场生成报告。
+
+    两个可靠性改动（D-075 G3 根因：原版只在全部 persona 跑完后写一次产物）：
+    1. 每个 persona 单独 try/except：任一 persona 抛异常只记该条 5 个 CP 全 False，
+       其余 persona 继续跑，整体仍是字段齐全的产物，chain_gate 能算出完成率；
+    2. 每跑完一个 persona 就原子写一次 progress_path（status=PARTIAL），进程被外部
+       收口/杀掉时也留下可判定的完整产物，不再"exit=1 且无产物"。
+    """
     if mode not in ("mock", "real"):
         raise ValueError(f"unknown mode: {mode}")
     selected = items[:limit] if limit else items
     results: list[dict] = []
+    errors: list[dict] = []
     client = None
     db = None
     current_db = None
     token = None
+
+    def checkpoint(status: str) -> None:
+        if progress_path is not None:
+            atomic_write_json(progress_path,
+                              finalize_result({"results": results, "errors": errors, "status": status},
+                                              mode, fault, run_id))
+
     try:
         if mode == "real":
             prepare_real_env()
@@ -384,11 +456,25 @@ def run(items: list[dict], mode: str = "mock", fault: str | None = None,
         for item in selected:
             p = item["persona"]
             print(f"\n=== E2 {mode}: {item.get('id')} / {p.get('tag')} ===")
-            if mode == "mock":
-                trace = mock_trace(item, fault)
-            else:
-                trace = real_trace(item, db, client)
-            scored = evaluate_trace(item, trace)
+            try:
+                if mode == "mock":
+                    trace = mock_trace(item, fault)
+                else:
+                    trace = real_trace(item, db, client)
+                scored = evaluate_trace(item, trace)
+            except Exception as exc:
+                # 该 persona 异常不能让整批丢产物：记一条全 FAIL 的标准结果，继续下一个。
+                err = _safe_error(exc)
+                errors.append({"id": item.get("id"), "error": err})
+                print(f"  [E2 ERROR] {item.get('id')}: {err}", file=sys.stderr)
+                trace = {"tag": p.get("tag"), "loss_type": p.get("loss_type"), "error": err,
+                         "n_turns": 0, "gen_filler_turns": 0, "done": False,
+                         "report_ready": False, "reached_complete": False,
+                         "elapsed_s": 0.0, "turns": [], "report": None}
+                scored = evaluate_trace(item, trace)
+                scored["checkpoints"] = {name: False for name in CHECKPOINT_NAMES}
+                scored["overall_pass"] = False
+                scored["evidence"]["error"] = err
             results.append({
                 "id": item.get("id"), "source_id": item.get("source_id"),
                 "tag": p.get("tag"), "loss_type": p.get("loss_type"),
@@ -401,26 +487,16 @@ def run(items: list[dict], mode: str = "mock", fault: str | None = None,
             print(f"  轮数: n_turns={scored['evidence']['turns']['n_turns']} "
                   f"filler={scored['evidence']['turns']['gen_filler_turns']} "
                   f"上限={scored['evidence']['turns']['max_allowed_turns']}")
+            checkpoint("PARTIAL")
     finally:
         if current_db is not None and token is not None:
             current_db.reset(token)
         if db is not None:
             db.close()
 
-    pass_counts = {name: sum(1 for r in results if r["checkpoints"].get(name)) for name in CHECKPOINT_NAMES}
-    overall = bool(results) and all(r["overall_pass"] for r in results)
-    return {
-        "tool": "e2_interview_chain", "schema_version": "1.0", "mode": mode, "fault": fault,
-        "口径": ("mock=构造trace验评测结构，非产品行为证据；persona=synthetic-handwritten"
-                 if mode == "mock" else "真实 hy4 同步访谈→报告；persona=synthetic-handwritten；key 不入库"),
-        "threshold": {"reasonable_max_turns": REASONABLE_MAX_TURNS,
-                      "filler_soft_limit": FILLER_SOFT_LIMIT,
-                      "personalization_min_anchors": PERSONALIZATION_MIN_ANCHORS},
-        "results": results,
-        "summary": {"users": len(results), "checkpoint_pass_counts": pass_counts,
-                    "soft_warning_users": sum(1 for r in results if r["evidence"]["soft_warnings"]),
-                    "overall_pass": overall, "exit_code": 0 if overall else 1},
-    }
+    return finalize_result(
+        {"results": results, "errors": errors, "status": "PARTIAL" if errors else "COMPLETED"},
+        mode, fault, run_id)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -433,11 +509,32 @@ def main(argv: list[str] | None = None) -> int:
                     default=None, help="mock 模式注入故障，构造性验证守卫")
     args = ap.parse_args(argv)
 
-    items = load_batch(args.batch)
-    result = run(items, mode="mock" if args.mock else "real", fault=args.fault, limit=args.limit)
-    text = json.dumps(result, ensure_ascii=False, indent=2)
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(text + "\n", encoding="utf-8")
+    mode = "mock" if args.mock else "real"
+    run_id = uuid.uuid4().hex[:8]
+    result = empty_result(mode, args.fault, run_id)
+    try:
+        items = load_batch(args.batch)
+        result = run(items, mode=mode, fault=args.fault, limit=args.limit,
+                     progress_path=args.out, run_id=run_id)
+    except Exception as exc:
+        # 致命异常（批次读不到 / real 环境装配失败 / 非 persona 级错误）：
+        # 异常路径也必须落完整产物；只接收本次 run_id 的增量结果，绝不复活上次陈旧产物。
+        err = _safe_error(exc)
+        print(f"[E2] FATAL（异常路径仍写完整产物）: {err}", file=sys.stderr)
+        try:
+            partial = json.loads(args.out.read_text(encoding="utf-8"))
+            if (partial.get("run_id") == run_id and isinstance(partial.get("results"), list)
+                    and partial["results"]):
+                result = partial
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+        errors = list(result.get("errors") or [])
+        errors.append({"id": None, "error": err})
+        result = finalize_result(
+            {"results": result.get("results") or [], "errors": errors, "status": "FATAL"},
+            mode, args.fault, run_id)
+    finally:
+        atomic_write_json(args.out, result)
     print(f"\n[E2] {result['summary']} -> {args.out}")
     return int(result["summary"]["exit_code"])
 

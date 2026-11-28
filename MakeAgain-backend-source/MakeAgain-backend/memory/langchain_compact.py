@@ -74,10 +74,13 @@ def from_lc_messages(messages) -> list[dict]:
 
 
 def compact_via_langchain(turns: list[dict], client, *, trigger_tokens: int, keep_messages: int,
-                          summarizer_fn=None) -> list[dict] | None:
+                          summarizer_fn=None, token_counter=None) -> list[dict] | None:
     """返回压缩后的 turns（含摘要 system 消息）；失败/未触发返回 None 让调用方回退。
 
     summarizer_fn: callable(messages)->str；不传则用 client + 中文摘要 prompt。
+    token_counter: callable(messages)->int；D-083 由调用方注入与 estimate_tokens 同口径的
+        计数器。默认 count_tokens_approximately 与中文 token 估算不一致，会让中间件内部
+        判定与 maybe_compact 的判定分歧（两处都必须只算不含摘要的新消息）。
     """
     try:
         lc_msgs = to_lc_messages(turns)
@@ -99,12 +102,15 @@ def compact_via_langchain(turns: list[dict], client, *, trigger_tokens: int, kee
                 return (resp.get("content") or "").strip()
             summarizer = RunnableLambda(lambda msgs: summarizer_fn_default(msgs))
 
-        mw = SummarizationMiddleware(
+        mw_kwargs = dict(
             model=_StubChatModel(),
             trigger=("tokens", trigger_tokens),
             keep=("messages", keep_messages),
             summarizer=summarizer,
         )
+        if token_counter is not None:
+            mw_kwargs["token_counter"] = token_counter
+        mw = SummarizationMiddleware(**mw_kwargs)
         out = mw.before_model({"messages": lc_msgs}, runtime=None)
         if not out or "messages" not in out:
             return None

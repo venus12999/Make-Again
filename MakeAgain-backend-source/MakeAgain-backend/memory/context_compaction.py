@@ -21,6 +21,7 @@ import json
 import logging
 import math
 import os
+import re
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -45,6 +46,12 @@ DEFAULT_CONTEXT_WINDOW = int(os.getenv("COMPACTION_CONTEXT_WINDOW", "6000"))
 # RECOMMENDED_MAX_TOKENS=2000 只是短输入基线（H4 mt=2000 len=477），长摘要下已被实测推翻。
 # 环境变量可覆盖以便调参，语义（3 次重试 + SUMMARY_EMPTY/MALFORMED/TOO_SHORT 逐字节回退）不变。
 COMPACTION_SUMMARY_MAX_TOKENS = int(os.getenv("COMPACTION_SUMMARY_MAX_TOKENS", "8000"))
+
+# D-083（压缩 token 上升根因修复）：旧摘要只读注入——不参与触发判定、不喂给 summarizer，
+# 新摘要 = 旧摘要 + 增量段（确定性合并，不让模型"复述旧摘要"），并设字数上界防止滚雪球。
+# 对标 Codex 保留预算 / Claude 窗口比例的 SQLite 最简版；默认 2000 字，env 可覆盖调参。
+# 注意：这只是"防单调膨胀"的上界，具体取值属调参，须按真跑结果再定，不宣称是最优值。
+COMPACTION_SUMMARY_MAX_CHARS = int(os.getenv("COMPACTION_SUMMARY_MAX_CHARS", "2000"))
 
 
 def compaction_enabled() -> bool:
@@ -218,6 +225,71 @@ def build_summary_messages(messages_to_summarize: list[dict], previous_summary: 
     return [{"role": "system", "content": SUMMARY_SYSTEM}, {"role": "user", "content": user_content}]
 
 
+# ---------------- 摘要有界合并（D-083：不滚雪球）----------------
+
+# 优先保留的三节：关系画像和具体事实是 D-070 事实门禁（林夏/周明远/橘子）的落点。
+_SUMMARY_PRIORITY_SECTIONS = ("这段关系/话题", "用户的画像与偏好", "已聊过的重要事实")
+_TRUNC_MARK = "\n\n…（摘要已截断，仅保留关键事实）"
+
+
+def _is_priority_section(header: str) -> bool:
+    return any(k in header for k in _SUMMARY_PRIORITY_SECTIONS)
+
+
+def bound_summary(summary: str | None, max_chars: int | None = None) -> str | None:
+    """把摘要压到字数上界内：优先保留关系/画像/事实三节，再补其他节，最后硬截断兜底。
+
+    纯字符串操作、无 LLM——不让模型"复述旧摘要"是 D-083 去滚雪球的关键。
+    """
+    if not summary:
+        return summary
+    limit = max_chars if max_chars is not None else COMPACTION_SUMMARY_MAX_CHARS
+    if limit <= 0 or len(summary) <= limit:
+        return summary
+
+    parts = re.split(r"(?m)^(## .+?)\s*$", summary)
+    blocks: list[tuple[str, str]] = []
+    preamble = parts[0].strip()
+    if preamble:
+        blocks.append(("## 前言", preamble))
+    for i in range(1, len(parts), 2):
+        header = parts[i]
+        body = parts[i + 1].strip() if i + 1 < len(parts) else ""
+        blocks.append((header, body))
+
+    ordered = [b for b in blocks if _is_priority_section(b[0])] + [b for b in blocks if not _is_priority_section(b[0])]
+    out = ""
+    for header, body in ordered:
+        block = f"{header}\n{body}" if body else header
+        sep = "\n\n" if out else ""
+        if len(out) + len(sep) + len(block) <= limit - len(_TRUNC_MARK):
+            out += sep + block
+            continue
+        # 预算不够：关键节仍尽量塞入（截尾），非关键节直接丢弃；追加截断标记。
+        room = limit - len(_TRUNC_MARK) - len(out) - len(sep)
+        if room > 40 and _is_priority_section(header):
+            out += sep + block[:room] + _TRUNC_MARK
+        else:
+            out += _TRUNC_MARK if out else (summary[: limit - len(_TRUNC_MARK)] + _TRUNC_MARK)
+        break
+    return out[:limit]
+
+
+def merge_summary(old_summary: str | None, incremental: str | None) -> str | None:
+    """旧摘要只读 + 新消息增量段 → 有界新摘要。
+
+    D-083：summarizer 只看到新消息，旧摘要由这里确定性拼接，避免"摘要再摘要"把旧文本
+    复述/扩张（K2 实测 summary_len 872→8932 单调涨就是这条路径）。D-070 的早期事实
+    因旧摘要原文保留而继续可召回，冻结在 COMPACTION_SUMMARY_MAX_CHARS 内。
+    """
+    if not incremental:
+        return bound_summary(old_summary) if old_summary else None
+    if not old_summary:
+        return bound_summary(incremental)
+    merged = old_summary.rstrip() + "\n\n## 后续补充\n" + incremental.strip()
+    return bound_summary(merged)
+
+
 # ---------------- 压缩执行 ----------------
 
 @dataclass
@@ -321,12 +393,14 @@ def load_latest_entry(db, session_id: str) -> CompactionEntry | None:
 # ---------------- 公共入口（companion.py + 三场景引擎共用）----------------
 
 def maybe_compact(db, user_id: str, session_id: str | None, turns: list[dict], client) -> tuple[list[dict], str | None]:
-    """长对话压缩的统一入口（D-070：从 companion.py 提出来给四个引擎共用）。
+    """长对话压缩的统一入口（D-070 接四引擎；D-083 修 token 上升根因）。
 
     - 开关关闭 → 原样返回 turns（逐字节回退，零影响）
-    - 超阈值 → 用全量历史压缩，返回精简后的 turns + 摘要字符串
+    - 触发判定只看【高水位边界后的新消息】：旧摘要只读注入，不进判定、不进 summarizer
+    - 压缩成功 → 边界推进到 new_rows 的最大真实 ChatMessage.id（不再内容相等匹配）
+    - 新摘要 = 旧摘要 + 增量段（确定性合并 + 有界），不滚雪球
     - 任何失败 → 原样返回 turns（压缩是增强，不是主链路依赖）
-    调用方把摘要作为 system 消息插在历史前（PI: system + summary + kept messages）。
+    调用方把摘要作为 system 消息插在历史前（PI: system + summary + kept messages），一处注入。
     """
     if not compaction_enabled():
         return turns, None
@@ -334,8 +408,8 @@ def maybe_compact(db, user_id: str, session_id: str | None, turns: list[dict], c
     sid = session_id or ("default:" + user_id)
 
     # 关键（D-070）：摘要一旦落库就每轮持续注入——早期事实靠它保住。
-    # D-078：用已落库摘要的 first_kept_id 作边界，只把【边界之后的新消息】喂给压缩器，
-    # 模拟成熟 agent 的"压一次→替换历史→之后从摘要继续"（Codex replace_compacted_history）。
+    # D-083：摘要只读——只作为 system 前缀返回给调用方；旧实现把它塞进 compress_input，
+    # 中文 1 字≈1 token 使摘要单独越触发线 → 每轮触发的正反馈，现已切断。
     summary = None
     try:
         prev = load_latest_entry(db, sid)
@@ -352,72 +426,86 @@ def maybe_compact(db, user_id: str, session_id: str | None, turns: list[dict], c
             .order_by(ChatMessage.id.asc())
         ).all()
 
-        # 边界：上次压缩保留的第一条消息的 id（真实 ChatMessage.id，不是数组下标）
+        # D-083：真实 ChatMessage.id 高水位边界。旧实现拿"第一条保留消息的文本"去全量
+        # new_rows 做 content 相等匹配（旧 cc.py:388-392/406-409），重复话术会命中更早一条，
+        # 匹配不上就回退 0 → 下一轮 isdigit("0") 真 → 全量重压。现在直接读高水位，
+        # 并校验该 id 确实属于当前会话，杜绝 D-077 遗留的 index 行被当真实 id。
         boundary_id = None
         if prev and prev.first_kept_id and prev.first_kept_id.isdigit():
-            boundary_id = int(prev.first_kept_id)
+            candidate = int(prev.first_kept_id)
+            if candidate > 0 and any(r.id == candidate for r in all_rows):
+                boundary_id = candidate
+            else:
+                logger.warning("stale compaction boundary %s not in session %s; reset to full history",
+                               prev.first_kept_id, sid)
 
-        # 压缩输入 = 摘要(作为历史) + 边界之后的新消息；不是每轮拿全量重压
         new_rows = [r for r in all_rows if boundary_id is None or r.id > boundary_id]
-        compress_input = [{"role": r.role, "content": r.content} for r in new_rows]
-        if summary:
-            compress_input.insert(0, {"role": "system", "content": summary})
-        need_compact = should_compact(estimate_context_tokens(compress_input))
+        # 触发判定不含摘要（D-083 核心）：只用边界后的新消息算 token。
+        decision = [{"role": r.role, "content": r.content} for r in new_rows]
+        need_compact = should_compact(estimate_context_tokens(decision))
 
         if need_compact:
-            kept, new_summary, new_boundary = None, None, None
+            kept, incremental, engine_used = None, None, None
 
-            # D-078：优先走 LangChain SummarizationMiddleware（本机已装依赖，官方实现）
-            if os.getenv("USE_LANGCHAIN_COMPACTION", "1").strip().lower() in {"1", "true", "yes", "on"}:
+            # D-080：优先走 LangChain SummarizationMiddleware；传入的消息不含旧摘要 system，
+            # 且用同口径 token_counter，中间件内部 before_model 判定与我们的判定一致（两处都不含摘要）。
+            lc_on = os.getenv("USE_LANGCHAIN_COMPACTION", "1").strip().lower() in {"1", "true", "yes", "on"}
+            if lc_on:
                 try:
                     from memory import langchain_compact as lc
                     from config import get_settings as _gs
+
+                    def _lc_token_counter(msgs):
+                        return sum(estimate_tokens({"content": getattr(m, "content", "") or ""}) for m in msgs)
+
                     lc_result = lc.compact_via_langchain(
-                        compress_input, client,
+                        decision, client,
                         trigger_tokens=DEFAULT_CONTEXT_WINDOW - DEFAULT_RESERVE_TOKENS,
-                        # keep 必须小于输入条数；compress_input=全量历史，保留 max_turns 条足够
                         keep_messages=_gs().session_context_max_turns,
+                        token_counter=_lc_token_counter,
                     )
                     if lc_result:
                         for t in lc_result:
                             if t.get("role") == "system" and lc.SUMMARY_BLOCK_MARK in t.get("content", ""):
-                                new_summary = t["content"].split(lc.SUMMARY_BLOCK_MARK + "\n", 1)[-1]
+                                incremental = t["content"].split(lc.SUMMARY_BLOCK_MARK + "\n", 1)[-1]
                                 break
-                        if new_summary:
-                            # 保留消息的第一条对应 new_rows 里的某条 → 用真实 id 作新边界
-                            real_kept = [t for t in lc_result if t.get("role") != "system"]
-                            if real_kept and new_rows:
-                                first_content = real_kept[0].get("content")
-                                matched = [r for r in new_rows if r.content == first_content]
-                                new_boundary = matched[0].id if matched else (boundary_id or 0)
-                            kept = lc_result
+                        if incremental:
+                            # D-083 去双注入：摘要只由调用方（companion/breakup/...）注入一次；
+                            # kept 里不能再带一条 SUMMARY_BLOCK_MARK system。
+                            kept = [t for t in lc_result
+                                    if not (t.get("role") == "system" and lc.SUMMARY_BLOCK_MARK in t.get("content", ""))]
+                            engine_used = "langchain"
                 except Exception as exc:
                     logger.warning("langchain compaction path failed, fallback to legacy: %s", exc)
 
-            # 自研回退（D-070/D-072 已验证）；也用于 USE_LANGCHAIN_COMPACTION=0
+            # 自研回退（D-070/D-072 已验证）；也用于 USE_LANGCHAIN_COMPACTION=0。
+            # D-083：不传 previous_entry —— summarizer 只看新消息，旧摘要由 merge_summary 确定性拼接。
             if kept is None:
-                result = compact(compress_input, client, sid, previous_entry=prev)
+                result = compact(decision, client, sid)
                 if result.error or result.entry is None:
                     logger.warning("compaction skipped: %s", result.error)
                 else:
-                    new_summary = result.entry.summary
+                    incremental = result.entry.summary
                     kept = result.kept_messages
-                    # 自研：摘要是 kept 之外的内容，边界取 new_rows 中第一条保留消息
-                    if new_rows:
-                        first_kept_content = kept[0].get("content") if kept else None
-                        matched = [r for r in new_rows if r.content == first_kept_content]
-                        new_boundary = matched[0].id if matched else (boundary_id or 0)
+                    engine_used = "legacy"
 
-            if kept is not None and new_summary:
+            if kept is not None and incremental:
+                combined = merge_summary(prev.summary if prev else None, incremental)
+                # D-083 高水位：本轮喂给压缩器的最后一条真实消息 id；不再 content 相等匹配。
+                new_boundary = max(r.id for r in new_rows)
+                before_tokens = estimate_context_tokens(decision)
+                after_tokens = estimate_context_tokens(kept)
                 entry = CompactionEntry(
-                    id=uuid.uuid4().hex, session_id=sid, summary=new_summary,
-                    first_kept_id=str(new_boundary or (boundary_id or 0)), tokens_before=estimate_context_tokens(compress_input),
+                    id=uuid.uuid4().hex, session_id=sid, summary=combined,
+                    first_kept_id=str(int(new_boundary)), tokens_before=before_tokens,
                     created_at=datetime.now(timezone.utc).isoformat(),
-                    details={"engine": "langchain" if os.getenv("USE_LANGCHAIN_COMPACTION", "1").strip().lower() in {"1", "true", "yes", "on"} else "legacy"},
+                    details={"engine": engine_used, "before_tokens": before_tokens,
+                             "after_tokens": after_tokens, "boundary_before": boundary_id or 0,
+                             "boundary_after": new_boundary, "summary_len": len(combined),
+                             "n_new_rows": len(new_rows)},
                 )
                 save_entry(db, entry)
-                summary = new_summary
-                # 返回给调用方：压缩后的精简消息（含摘要 system）+ 摘要字符串
+                summary = combined
                 return kept, summary
     except Exception as exc:
         logger.warning("compaction failed, keep original turns: %s", exc)
