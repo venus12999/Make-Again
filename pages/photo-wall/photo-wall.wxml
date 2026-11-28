@@ -1,0 +1,48 @@
+<!-- 照片墙 · D-085 从 zip3 HTML 原型移植 -->
+<view class="pw-root {{lit ? 'pw-lit' : 'pw-dark'}}">
+  <view class="pw-top">
+    <view class="pw-back" bindtap="back">‹ 收藏</view>
+    <text class="pw-title">照片墙</text>
+    <view class="pw-light" bindtap="toggleLight">{{lit ? '💡' : '🌙'}}</view>
+  </view>
+
+  <!-- 软木板网格 -->
+  <scroll-view scroll-y class="pw-scroll">
+    <view class="pw-board">
+      <view wx:for="{{photos}}" wx:key="id" class="pw-card pw-frame-{{item.frame}} {{item.top ? 'pw-top-card' : ''}}"
+            style="transform:rotate({{(index % 3 - 1) * 3}}deg)"
+            data-id="{{item.id}}" bindtap="openPhoto" bindlongpress="longPress">
+        <image class="pw-img" src="{{item.src}}" mode="aspectFill"/>
+        <view class="pw-caption">{{item.title || '照片'}}</view>
+      </view>
+      <view class="pw-add" bindtap="addPhoto">＋ 挂一张照片</view>
+    </view>
+  </scroll-view>
+
+  <!-- 详情：正面照片 / 背面记录卡，3D 翻面 -->
+  <view wx:if="{{detail}}" class="pw-overlay" bindtap="closePhoto">
+    <view class="pw-detail {{detail.flipped ? 'pw-flipped' : ''}}" catchtap="noop">
+      <view class="pw-face pw-front">
+        <image class="pw-detail-img" src="{{detail.src}}" mode="aspectFit"/>
+        <view class="pw-tape"><image src="/assets/photo-wall/washi.webp" mode="widthFix"/></view>
+        <view class="pw-detail-tap" bindtap="flip">轻点翻面 · 看记录 ›</view>
+      </view>
+      <view class="pw-face pw-back">
+        <image class="pw-stamp" src="/assets/photo-wall/st0.webp" mode="widthFix"/>
+        <block wx:if="{{!editing}}">
+          <text class="pw-bk-title">{{detail.title || '照片'}}</text>
+          <text class="pw-bk-meta">{{detail.date}} {{detail.place}}</text>
+          <scroll-view scroll-y class="pw-bk-scroll"><text class="pw-bk-note" selectable>{{detail.note || '还没有写下记录'}}</text></scroll-view>
+          <view class="pw-bk-actions"><view class="pw-btn" bindtap="startEdit">编辑</view><view class="pw-btn" bindtap="flip">翻回正面</view></view>
+        </block>
+        <block wx:else>
+          <input class="pw-field" value="{{editTitle}}" data-k="Title" bindinput="onField" placeholder="标题"/>
+          <input class="pw-field" value="{{editDate}}" data-k="Date" bindinput="onField" placeholder="日期"/>
+          <input class="pw-field" value="{{editPlace}}" data-k="Place" bindinput="onField" placeholder="地点"/>
+          <textarea class="pw-field pw-textarea" value="{{editNote}}" data-k="Note" bindinput="onField" placeholder="写下这段记忆…"/>
+          <view class="pw-bk-actions"><view class="pw-btn" bindtap="saveEdit">保存</view><view class="pw-btn" bindtap="flip">取消</view></view>
+        </block>
+      </view>
+    </view>
+  </view>
+</view>

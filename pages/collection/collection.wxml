@@ -12,7 +12,7 @@
         <view class="peg-art art-box"><view class="ab-lid"></view><view class="ab-body"></view><view class="ab-ribbon"></view></view>
         <text class="peg-label">物品</text>
       </view>
-      <view class="peg" bindtap="openBoard" data-key="photos" aria-label="拍立得">
+      <view class="peg" bindtap="openPhotoWall" aria-label="拍立得">
         <view class="peg-pin"></view>
         <view class="peg-art art-polaroid"><view class="ap-photo"></view></view>
         <text class="peg-label">拍立得</text>

@@ -1,0 +1,37 @@
+/* 照片墙 · D-085（视觉参考 zip3 原型：软木板 + 拍立得） */
+.pw-root { min-height: 100vh; background: linear-gradient(160deg,#EFE6DA,#E6D9C8); transition: filter .4s; }
+.pw-dark { filter: brightness(.55) saturate(.85); }
+.pw-top { display: flex; align-items: center; justify-content: space-between; padding: 60rpx 40rpx 24rpx; }
+.pw-back { font-size: 28rpx; color: #8A7662; }
+.pw-title { font-size: 32rpx; font-weight: 500; color: #5C4A3E; letter-spacing: 4rpx; }
+.pw-light { font-size: 36rpx; }
+.pw-scroll { height: calc(100vh - 150rpx); }
+.pw-board { display: flex; flex-wrap: wrap; padding: 30rpx 26rpx 60rpx; gap: 26rpx; }
+.pw-card { width: 200rpx; padding: 14rpx 14rpx 44rpx; background: #FFFDF8; border-radius: 4rpx; box-shadow: 0 10rpx 24rpx rgba(80,60,40,.22); position: relative; }
+.pw-top-card { box-shadow: 0 12rpx 30rpx rgba(120,80,40,.35); }
+.pw-frame-1 { background: #FDF6F0; }
+.pw-frame-2 { background: #F7F2E6; }
+.pw-frame-3 { background: #EDE7F2; }
+.pw-img { width: 100%; height: 200rpx; border-radius: 2rpx; display: block; }
+.pw-caption { position: absolute; bottom: 10rpx; left: 0; right: 0; text-align: center; font-size: 19rpx; color: #7A6455; }
+.pw-add { width: 200rpx; height: 240rpx; border: 2rpx dashed #C4A98C; border-radius: 8rpx; display: flex; align-items: center; justify-content: center; color: #9C8069; font-size: 26rpx; }
+
+.pw-overlay { position: fixed; inset: 0; background: rgba(40,28,20,.7); display: flex; align-items: center; justify-content: center; z-index: 20; }
+.pw-detail { width: 600rpx; height: 800rpx; position: relative; transition: transform .7s; transform-style: preserve-3d; }
+.pw-flipped { transform: rotateY(180deg); }
+.pw-face { position: absolute; inset: 0; backface-visibility: hidden; border-radius: 16rpx; box-shadow: 0 24rpx 60rpx rgba(0,0,0,.35); overflow: hidden; }
+.pw-front { background: #FFFDF8; display: flex; flex-direction: column; align-items: center; padding: 60rpx 30rpx 30rpx; box-sizing: border-box; }
+.pw-detail-img { width: 100%; flex: 1; }
+.pw-tape { position: absolute; top: 26rpx; width: 200rpx; }
+.pw-tape image { width: 100%; }
+.pw-detail-tap { font-size: 24rpx; color: #9C8069; padding: 20rpx; }
+.pw-back { background: #F7EFE3; transform: rotateY(180deg); padding: 50rpx 40rpx; box-sizing: border-box; display: flex; flex-direction: column; }
+.pw-stamp { position: absolute; right: 30rpx; top: 30rpx; width: 90rpx; }
+.pw-bk-title { font-size: 34rpx; font-weight: 500; color: #5C4A3E; }
+.pw-bk-meta { font-size: 22rpx; color: #9C8069; margin-top: 12rpx; }
+.pw-bk-scroll { flex: 1; margin-top: 24rpx; }
+.pw-bk-note { font-size: 27rpx; line-height: 1.9; color: #6A5647; white-space: pre-wrap; }
+.pw-bk-actions { display: flex; gap: 20rpx; margin-top: 20rpx; }
+.pw-btn { flex: 1; text-align: center; padding: 20rpx; background: #B8A088; color: #fff; border-radius: 40rpx; font-size: 26rpx; }
+.pw-field { font-size: 26rpx; color: #5C4A3E; border-bottom: 1rpx solid #D9C6B0; padding: 16rpx 0; margin-bottom: 12rpx; }
+.pw-textarea { height: 260rpx; border: 1rpx solid #D9C6B0; border-radius: 12rpx; padding: 16rpx; }

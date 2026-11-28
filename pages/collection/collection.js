@@ -47,6 +47,7 @@ Page({
   },
   readLetter() { wx.navigateTo({ url: '/pages/letter/letter' }) },
   openMailbox() { wx.navigateTo({ url: '/pages/mailbox/mailbox' }) },
+  openPhotoWall() { wx.navigateTo({ url: '/pages/photo-wall/photo-wall' }) },
   startChat() {
     if (this.data.openingChat) return
     this.setData({ openingChat: true })

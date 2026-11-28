@@ -7,6 +7,7 @@
     "pages/profile/profile",
     "pages/letter/letter",
     "pages/mailbox/mailbox",
+    "pages/photo-wall/photo-wall",
     "pages/profile/edit",
     "pages/privacy/privacy"
   ],
