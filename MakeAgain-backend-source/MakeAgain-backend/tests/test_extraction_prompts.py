@@ -119,6 +119,21 @@ def _b(obj):
     return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
+def _b_core(obj):
+    """剥掉 D-089 溯源元数据 evidence_quote 后逐字节对照。
+
+    evidence_quote 是事实机械校验功能（USE_FACT_EVIDENCE，默认生效）附加的溯源字段，
+    与 USE_MEM_PROMPTS 路径无关；剥掉它再比，才能守住本文件'两条抽取路径行为一致'的原意。
+    """
+    import copy
+    o = copy.deepcopy(obj)
+    if isinstance(o, dict):
+        for f in (o.get("facts") or []):
+            if isinstance(f, dict):
+                f.pop("evidence_quote", None)
+    return _b(o)
+
+
 LEGACY_PAYLOAD = {
     "facts": [{"kind": "memory", "fact": "去年生日他送我的手表，我一直戴着", "confidence": 0.8}],
     "summary": "回忆去年生日的礼物",
@@ -146,6 +161,9 @@ def test_switch_values(monkeypatch, value, expected):
 
 def test_off_path_byte_identical_to_baseline(monkeypatch):
     monkeypatch.delenv("USE_MEM_PROMPTS", raising=False)
+    # 本测试守卫的是 USE_MEM_PROMPTS 关臂契约；evidence 溯源（D-089 默认生效）
+    # 是另一个独立功能，显式关掉它才能逐字节对比本路径，避免两个功能串扰。
+    monkeypatch.setenv("USE_FACT_EVIDENCE", "0")
     corpus = [
         "去年生日他送我的手表,我一直戴着",
         "上周六在公园散步时想起奶奶做的红烧肉",
@@ -157,7 +175,7 @@ def test_off_path_byte_identical_to_baseline(monkeypatch):
             base_client = FakeClient([None, LEGACY_PAYLOAD])
             got = ext.extract_turn(got_client, text, object_hint=hint)
             expected = _baseline_extract_turn(base_client, text, object_hint=hint)
-            assert _b(got) == _b(expected), (text, hint)
+            assert _b_core(got) == _b_core(expected), (text, hint)
             assert len(got_client.calls) == len(base_client.calls) == 2
             for got_call, base_call in zip(got_client.calls, base_client.calls):
                 assert _b(got_call["messages"]) == _b(base_call["messages"])
@@ -166,7 +184,7 @@ def test_off_path_byte_identical_to_baseline(monkeypatch):
 
     # mock 模式同样逐字节一致
     mock_new, mock_base = FakeClient([], mock=True), FakeClient([], mock=True)
-    assert _b(ext.extract_turn(mock_new, corpus[0])) == _b(_baseline_extract_turn(mock_base, corpus[0]))
+    assert _b_core(ext.extract_turn(mock_new, corpus[0])) == _b_core(_baseline_extract_turn(mock_base, corpus[0]))
 
 
 # --- ② 开关开启：复制 prompt 上链路，输出带 attributed_to / linked_memory_ids ---
@@ -212,7 +230,7 @@ def test_new_path_failure_falls_back_to_legacy(monkeypatch):
     monkeypatch.setenv("USE_MEM_PROMPTS", "1")
     client = FakeClient([None, RuntimeError("LLM down"), LEGACY_PAYLOAD])
     got = ext.extract_turn(client, "去年生日他送我的手表,我一直戴着")
-    assert _b(got) == _b(_baseline_extract_turn(FakeClient([None, LEGACY_PAYLOAD]),
+    assert _b_core(got) == _b_core(_baseline_extract_turn(FakeClient([None, LEGACY_PAYLOAD]),
                                                "去年生日他送我的手表,我一直戴着"))
     assert "attributed_to" not in got["facts"][0]  # 回退后是基线事实形态
     assert len(client.calls) == 3
@@ -223,7 +241,9 @@ def test_empty_extraction_on_long_text_falls_back(monkeypatch):
     text = "去年生日他送我的手表我一直戴着,上周六又在公园想起奶奶做的红烧肉,那味道这辈子忘不掉"
     client = FakeClient([None, {"memory": []}, LEGACY_PAYLOAD])
     got = ext.extract_turn(client, text)
-    assert got["facts"] == LEGACY_PAYLOAD["facts"]
+    # D-089 默认开 evidence 校验后 fact 多一个溯源字段，比核心字段（其余全等）
+    assert [{k: f.get(k) for k in ("kind", "fact", "confidence")} for f in got["facts"]] == \
+           [{k: f.get(k) for k in ("kind", "fact", "confidence")} for f in LEGACY_PAYLOAD["facts"]]
     assert len(client.calls) == 3
 
 

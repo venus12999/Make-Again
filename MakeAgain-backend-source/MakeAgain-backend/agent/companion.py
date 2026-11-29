@@ -152,9 +152,9 @@ def _context_block(db, user_id: str, message: str, portraits: dict, memories: li
     if portraits.get("object"):
         stable.append(f"[思念对象画像]\n{_dict_text(portraits['object'])}")
 
-    # [半稳定] 事实即时固化快速通道（USE_FACT_FASTPATH，默认关）。
-    # 开关关闭时本段完全不执行，上下文块与接线前逐字节一致；
-    # 开启时把上一轮同步固化的高置信 user/object 事实直接注入，不等 Candidate 确认/画像合并。
+    # [半稳定] 事实即时固化快速通道（默认生效）。
+    # 把上一轮同步固化的高置信 user/object 事实直接注入，不等 Candidate 确认/画像合并；
+    # 显式 USE_FACT_FASTPATH=0 仅用于故障隔离/对照，正常产品运行恒为开臂。
     # 失败 swallow，绝不打断对话；不触碰压缩摘要注入（cc.maybe_compact 仍在原调用点）。
     if fastpath_enabled():
         try:

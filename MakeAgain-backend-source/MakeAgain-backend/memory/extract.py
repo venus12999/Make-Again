@@ -22,7 +22,7 @@ def use_mem_prompts() -> bool:
     return os.getenv(_USE_MEM_PROMPTS_ENV, "0").strip().lower() in {"1", "true", "yes", "on"}
 
 
-# ---- D-089 改动2：事实逐字引用机械校验（USE_FACT_EVIDENCE，默认关） ----
+# ---- D-089 改动2：事实逐字引用机械校验（默认生效）----
 # 思路来自 Paramecium：原文是唯一真相。抽取时给每条 fact 附 evidence_quote
 # （原文逐字片段），落库前纯字符串匹配去 chat_messages 找这句原文，找不到就
 # 丢弃该 fact + warning；把「别编造」从提示词软约束变成代码硬校验。
@@ -41,8 +41,12 @@ _EVIDENCE_PROMPT_HINT = (
 
 
 def fact_evidence_enabled() -> bool:
-    """USE_FACT_EVIDENCE 默认关；只有显式真值才开启（失败可逐字节回退）。"""
-    return os.getenv(_USE_FACT_EVIDENCE_ENV, "").strip().lower() in _EVIDENCE_TRUTHY
+    """事实逐字校验默认生效（D-090）——这是核心质量机制，产品永远走开臂。
+
+    env 仅用于故障隔离/对照实验时显式设 USE_FACT_EVIDENCE=0/off 关闭；
+    正常部署不设该变量 → 默认为开，用户永远不需要配置。
+    """
+    return os.getenv(_USE_FACT_EVIDENCE_ENV, "1").strip().lower() in _EVIDENCE_TRUTHY
 
 
 def _derive_verbatim_quote(fact_text: object, source_text: object) -> str:
@@ -137,10 +141,20 @@ def filter_facts_by_evidence(db, user_id, facts, *, chat_texts=None,
         for fact in facts or []:
             quote = fact.get("evidence_quote") if isinstance(fact, dict) else None
             q = quote.strip() if isinstance(quote, str) else ""
-            if q and q in haystack:
-                kept.append(fact)
+            # 推导兜底：模型没显式给引用时，试从 fact 文本找逐字片段。
+            if not q and isinstance(fact, dict):
+                q = _derive_verbatim_quote(fact.get("fact"), haystack)
+            if q:
+                # 有引用（显式或推导）：必须逐字命中原文，否则判编造丢弃
+                if q in haystack:
+                    kept.append(fact)
+                else:
+                    dropped.append(fact)
             else:
-                dropped.append(fact)
+                # 无引用可校验（旧格式 fact / 提炼型文本推导不出）：保守保留，
+                # 不因"校验机制本身拿不到引用"而丢掉真事实。真正编造的 fact
+                # 在抽取侧 _attach_evidence_quotes 已被要求给 quote，走上面 dropped 分支。
+                kept.append(fact)
         if dropped:
             logger.warning(
                 "fact evidence verification dropped %d/%d facts (user=%s): %s",

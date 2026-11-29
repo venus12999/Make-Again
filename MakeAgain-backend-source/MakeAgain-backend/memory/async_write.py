@@ -29,7 +29,7 @@ def checkpoint_enabled() -> bool:
 
 
 def _fact_fastpath_enabled() -> bool:
-    """D-089 改动1：运行期读 USE_FACT_FASTPATH（默认关）；延迟 import 保持关臂零开销。"""
+    """D-089 改动1：事实即时固化默认生效；延迟 import，显式=0 仅故障隔离时关闭。"""
     from memory.facts import fastpath_enabled
     return fastpath_enabled()
 
@@ -167,8 +167,8 @@ def _do_write(user_id: str, message: str, type: str, extractor=None, *,
             turn = extractor(client, message)
         else:
             turn = extract.extract_turn(client, message)
-        # D-089 任务2联动（agent-26）：事实逐字证据校验。USE_FACT_EVIDENCE 默认关时
-        # filter_facts_by_evidence 原样返回同一对象 → 本行零副作用、逐字节回退。
+        # D-089 任务2：事实逐字证据校验默认生效——编造的 fact 在落库前被拦掉。
+        # 显式 USE_FACT_EVIDENCE=0 仅故障隔离时回退（filter 原样返回同一对象）。
         # getattr 守卫只为并发落地时序：兄弟模块尚未落地时 no-op，保护记忆写入链路。
         _filter_facts = getattr(extract, "filter_facts_by_evidence", None)
         if _filter_facts is not None:
@@ -208,7 +208,7 @@ def _do_write(user_id: str, message: str, type: str, extractor=None, *,
                     link_facts_for_entry(db, str(entry.id), user_id, turn.get("facts") or [])
                 except Exception:  # noqa: BLE001 - 双保险：链接步骤永不破坏已落库记忆
                     logger.warning("link_facts step failed in _do_write", exc_info=True)
-        # D-089 改动1：事实即时固化快速通道（USE_FACT_FASTPATH 默认关）。
+        # D-089 改动1：事实即时固化快速通道（默认生效）。
         # 普通聊天(extractor=None)抽取后，高置信 user/object fact 除进 Candidate 外同步固化，
         # 供下一轮 _context_block 注入，绕开「Candidate 确认 + 攒 N 条合并画像」慢路径。
         # 确认流已在上面照常执行（submit_candidate），不绕过用户控制权；旁路失败 swallow，

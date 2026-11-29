@@ -1,7 +1,8 @@
-"""D-089 改动1 · 事实即时固化快速通道（USE_FACT_FASTPATH，默认关）离线单测。
+"""D-089 改动1 · 事实即时固化快速通道（默认生效）离线单测。
 
 验收四条：
-  V1 纯函数筛选：只收显式高置信 user/object，去重/截断；开关默认关。
+  V1 纯函数筛选：只收显式高置信 user/object，去重/截断；默认生效。
+  （测试基线用显式 USE_FACT_FASTPATH=0 构造关臂对照，产品运行恒为开臂。）
   V2 关闭逐字节：关臂零写库、get 恒 []、_context_block 输出与开臂"无快速事实"逐字节相等。
   V3 开启立即可见：写入→读取→注入上下文；累积去重；跨 Journey 隔离。
   V4 失败回退：落库/读取异常 swallow；_do_write 快速通道失败不破坏已完成的记忆落库；
@@ -24,7 +25,8 @@ from memory.scope import current_db
 
 @pytest.fixture(autouse=True)
 def _flag_clean(monkeypatch):
-    monkeypatch.delenv("USE_FACT_FASTPATH", raising=False)
+    # 默认已生效；测试基线统一显式关，各用例再按需 setenv("1") 切开臂
+    monkeypatch.setenv("USE_FACT_FASTPATH", "0")
 
 
 @pytest.fixture
@@ -47,8 +49,9 @@ _FACTS = [
 
 
 # ==================== V1：纯函数筛选 ====================
-def test_v1_select_fast_facts_and_default_off():
-    assert facts.fastpath_enabled() is False, "默认必须关"
+def test_v1_select_fast_facts_and_default_on(monkeypatch):
+    monkeypatch.delenv("USE_FACT_FASTPATH", raising=False)
+    assert facts.fastpath_enabled() is True, "默认必须生效（产品核心机制，用户无需配置）"
     assert facts.select_fast_facts(_FACTS) == ["我叫林夏", "猫叫橘子"]
     assert facts.select_fast_facts(_FACTS, max_n=1) == ["我叫林夏"]
     assert facts.select_fast_facts([]) == []

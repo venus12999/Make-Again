@@ -12,7 +12,7 @@ import os
 # 与 extract.py / interview.py 的 facts kind 口径保持一致
 FACT_KINDS = ("user", "object", "memory", "emotion_trigger", "goal", "time")
 
-# ---- USE_FACT_FASTPATH：事实即时固化快速通道（D-089 改动1，默认关）----
+# ---- 事实即时固化快速通道（D-089 改动1，默认生效）----
 # 只做纯函数过滤 + env 读取，零 LLM / 零 IO / 零依赖，供落库端与注入端共用同一开关口径。
 FASTPATH_ENV = "USE_FACT_FASTPATH"
 _FASTPATH_ENABLED_VALUES = frozenset(("1", "true", "yes", "on"))
@@ -69,8 +69,12 @@ def facts_for_context(facts, min_conf: float = 0.6, kinds=None, max_n: int = 2,
 
 
 def fastpath_enabled() -> bool:
-    """USE_FACT_FASTPATH 开关：运行期 os.getenv 读取，默认关（关臂零副作用逐字节回退）。"""
-    return (os.getenv(FASTPATH_ENV, "") or "").strip().lower() in _FASTPATH_ENABLED_VALUES
+    """事实即时固化：默认生效（D-090 用户定——产品不需要给用户/部署方留开关）。
+
+    显式设 USE_FACT_FASTPATH=0/off/false 可关闭，仅用于故障隔离/对照实验；
+    正常产品运行永远走开臂。默认值从关翻成开，用户无感。
+    """
+    return (os.getenv(FASTPATH_ENV, "1") or "").strip().lower() in _FASTPATH_ENABLED_VALUES
 
 
 def select_fast_facts(facts, *, min_conf: float = FASTPATH_MIN_CONF,

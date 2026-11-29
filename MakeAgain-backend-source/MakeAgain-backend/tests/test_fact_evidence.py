@@ -40,18 +40,19 @@ def facts():
 
 
 def _switch_off(monkeypatch):
-    monkeypatch.delenv("USE_FACT_EVIDENCE", raising=False)
+    # 默认已生效，关臂必须显式设假值（delenv 现在等于开臂）
+    monkeypatch.setenv("USE_FACT_EVIDENCE", "0")
 
 
 def _switch_on(monkeypatch):
     monkeypatch.setenv("USE_FACT_EVIDENCE", "1")
 
 
-# --- ① 开关默认关 / 显式真值 ---
+# --- ① 默认生效（产品核心机制，用户无需配置）/ 显式假值可关（仅故障隔离）---
 
-def test_switch_default_off(monkeypatch):
-    _switch_off(monkeypatch)
-    assert ext.fact_evidence_enabled() is False
+def test_switch_default_on(monkeypatch):
+    monkeypatch.delenv("USE_FACT_EVIDENCE", raising=False)
+    assert ext.fact_evidence_enabled() is True, "默认必须生效"
 
 
 def test_switch_values(monkeypatch):
@@ -84,17 +85,21 @@ def test_on_keeps_only_real_fact(facts, monkeypatch, caplog):
     assert "dropped 1/2 facts" in caplog.text
 
 
-def test_on_drops_fact_without_quote(monkeypatch):
+def test_on_keeps_fact_without_quote(monkeypatch):
+    """D-090 默认开后修正：无引用可校验的 fact 保守保留，避免误杀提炼型事实。"""
     _switch_on(monkeypatch)
     no_quote = {"kind": "user", "fact": "用户喜欢喝豆浆"}
     got = ext.filter_facts_by_evidence(None, "u1", [no_quote], chat_texts=[ORIGINAL])
-    assert got == []  # 没有 evidence_quote = 不可验证 = 不可信
+    assert got == [no_quote]  # 无引用且推导不出 → 无从校验 → 保守保留
 
 
-def test_on_empty_quote_dropped(monkeypatch):
+def test_on_empty_quote_keep_then_fake_quote_dropped(monkeypatch):
+    """空引用=无从校验保守保留；显式假引用但原文找不到=编造，丢弃。"""
     _switch_on(monkeypatch)
     empty = {"kind": "user", "fact": "用户喜欢喝豆浆", "evidence_quote": "   "}
-    assert ext.filter_facts_by_evidence(None, "u1", [empty], chat_texts=[ORIGINAL]) == []
+    assert ext.filter_facts_by_evidence(None, "u1", [empty], chat_texts=[ORIGINAL]) == [empty]
+    fake = {"kind": "user", "fact": "用户住在上海", "evidence_quote": "我住在上海"}
+    assert ext.filter_facts_by_evidence(None, "u1", [fake], chat_texts=[ORIGINAL]) == []
 
 
 # --- ④ 从真 chat_messages 读原文（in-process sqlite，非内存假列表） ---
