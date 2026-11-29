@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 
@@ -24,7 +25,10 @@ from sqlalchemy import select
 
 from config import get_settings
 from memory import store
+from memory.facts import FASTPATH_MAX_N, fastpath_enabled, select_fast_facts
 from memory.models import Portrait
+
+logger = logging.getLogger(__name__)
 
 _MERGE_SYSTEM = (
     "你是「重逢」的记忆整理助手。根据现有画像与聊天中累积的稳定事实,输出合并后的画像 JSON。"
@@ -430,3 +434,74 @@ def merge_if_due(db, user_id: str, client) -> bool:
     if not entity_portrait_enabled():
         return _baseline_merge_if_due(db, user_id, client)
     return _entity_merge_if_due(db, user_id, client)
+
+
+# ==================== USE_FACT_FASTPATH：事实即时固化（零新表、零迁移） ====================
+# D-089 改动1：普通聊天抽取后，高置信 user/object fact 除进 Candidate 外，同步固化一份
+# 「快速事实」供下一轮 _context_block 注入，绕开确认 + 攒 N 条合并画像的慢路径。
+# 落点复用现有 portraits 表：kind="fast_facts"，content={"items": [fact文本, ...]}，
+# 不改 models.py / store.py / 任何迁移；与 user/object 画像互不覆盖、互不渲染。
+# 用户控制权不变：Candidate 确认流照常跑，快速事实只是旁路增强，不替代确认。
+FAST_FACTS_KIND = "fast_facts"
+_FAST_FACTS_FIELD = "items"
+
+
+def _fast_scope_id(db, companion_id: str | None = None) -> str | None:
+    """快速事实按 Journey 隔离：显式 companion_id 优先，否则读请求作用域 db.info。"""
+    if companion_id is not None:
+        return companion_id
+    info = getattr(db, "info", None)
+    return info.get("companion_id") if isinstance(info, dict) else None
+
+
+def get_fast_facts(db, user_id: str, *, companion_id: str | None = None) -> list[str]:
+    """读取下一轮要注入的快速事实。开关关 / 无记录 / 任何异常都返回 []。"""
+    if not fastpath_enabled():
+        return []
+    try:
+        content = store.get_portrait(
+            db, user_id, FAST_FACTS_KIND, companion_id=_fast_scope_id(db, companion_id))
+        items = (content or {}).get(_FAST_FACTS_FIELD) or []
+        if not isinstance(items, (list, tuple)):
+            return []
+        return [str(x).strip() for x in items if str(x).strip()][:FASTPATH_MAX_N]
+    except Exception:  # noqa: BLE001 - 注入旁路，失败绝不打断对话
+        logger.warning("get_fast_facts failed; fallback to []", exc_info=True)
+        return []
+
+
+def upsert_fast_facts(db, user_id: str, facts, *, companion_id: str | None = None,
+                      max_n: int | None = None) -> list[str]:
+    """把高置信 user/object fact 同步固化进快速事实画像（旁路，失败 swallow）。
+
+    返回固化后的当前列表。开关关闭时零 IO 直接返回 []——后台写入链路与本功能接线前
+    逐字节一致；任何落库异常都吞掉并 rollback，绝不破坏已完成的记忆落库。
+    """
+    if not fastpath_enabled():
+        return []
+    cap = max_n or FASTPATH_MAX_N
+    picked = select_fast_facts(facts, max_n=cap)
+    if not picked:
+        return []
+    try:
+        cid = _fast_scope_id(db, companion_id)
+        current = store.get_portrait(
+            db, user_id, FAST_FACTS_KIND, companion_id=cid)
+        merged = [str(x).strip() for x in (current.get(_FAST_FACTS_FIELD) or []) if str(x).strip()]
+        seen = set(merged)
+        for text in picked:
+            if text not in seen:
+                merged.append(text)
+                seen.add(text)
+        merged = merged[-cap:]
+        store.upsert_portrait(
+            db, user_id, FAST_FACTS_KIND, {_FAST_FACTS_FIELD: merged},
+            status="draft", companion_id=cid)
+        return merged
+    except Exception:  # noqa: BLE001 - 旁路增强永不破坏已落库记忆
+        logger.warning("upsert_fast_facts failed; fallback to baseline", exc_info=True)
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        return []

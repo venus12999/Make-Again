@@ -274,7 +274,14 @@ def submit_candidate(db, user_id: str, *, type: str = "chat", content: str,
     开：只写 Candidate(review_status=pending) 到五层库候选表，不写业务库/五层 records/索引
         → 不可召回。
     关：逐字节调用基线 store.add_memory（同样的参数、同样的副作用），不产生 Candidate。
+
+    D-089 改动2：落库前先过 evidence_quote 机械校验（USE_FACT_EVIDENCE 默认关）。
+    开关关闭时 filter_facts_by_evidence 原样返回同一个 facts 对象，本函数与改动前
+    逐字节一致；开启时找不到原文逐字引用的 fact 被丢弃 + warning，校验异常回退保留全部。
     """
+    from memory import extract as _extract
+
+    facts = _extract.filter_facts_by_evidence(db, user_id, facts)
     if not confirmation_enabled():
         entry = _store.add_memory(
             db, user_id, type=type, content=content, summary=summary, facts=facts,

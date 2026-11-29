@@ -28,6 +28,12 @@ def checkpoint_enabled() -> bool:
     return os.getenv(USE_CHECKPOINT_ENV, "").strip().lower() in _CHECKPOINT_TRUTHY
 
 
+def _fact_fastpath_enabled() -> bool:
+    """D-089 改动1：运行期读 USE_FACT_FASTPATH（默认关）；延迟 import 保持关臂零开销。"""
+    from memory.facts import fastpath_enabled
+    return fastpath_enabled()
+
+
 def _maybe_save_checkpoint(db, user_id: str, message: str, type: str,
                            turn: dict | None, result: dict, session_id: str | None) -> None:
     """后台写入成功后落一份 checkpoint（最近主题 + 阶段 + 关键事实 id）。
@@ -161,6 +167,14 @@ def _do_write(user_id: str, message: str, type: str, extractor=None, *,
             turn = extractor(client, message)
         else:
             turn = extract.extract_turn(client, message)
+        # D-089 任务2联动（agent-26）：事实逐字证据校验。USE_FACT_EVIDENCE 默认关时
+        # filter_facts_by_evidence 原样返回同一对象 → 本行零副作用、逐字节回退。
+        # getattr 守卫只为并发落地时序：兄弟模块尚未落地时 no-op，保护记忆写入链路。
+        _filter_facts = getattr(extract, "filter_facts_by_evidence", None)
+        if _filter_facts is not None:
+            # fallback_text=message：schedule_memory_write 早于 save_chat_turn，worker 可能
+            # 先于当轮聊天原文落库；传当轮原文兜底，避免异步时差把真 fact 误杀（agent-26 加固）。
+            turn["facts"] = _filter_facts(db, user_id, turn.get("facts") or [], fallback_text=message)
         # 记忆用户控制权：普通聊天抽取(extractor=None)走 Candidate 确认流；
         # 场景提取器(breakup/loved_one/pet)携带 companion scope，直接落 Fact——
         # Candidate 登记册不带 scope，走确认会绕过 UC-4 跨 Journey 隔离。
@@ -194,6 +208,17 @@ def _do_write(user_id: str, message: str, type: str, extractor=None, *,
                     link_facts_for_entry(db, str(entry.id), user_id, turn.get("facts") or [])
                 except Exception:  # noqa: BLE001 - 双保险：链接步骤永不破坏已落库记忆
                     logger.warning("link_facts step failed in _do_write", exc_info=True)
+        # D-089 改动1：事实即时固化快速通道（USE_FACT_FASTPATH 默认关）。
+        # 普通聊天(extractor=None)抽取后，高置信 user/object fact 除进 Candidate 外同步固化，
+        # 供下一轮 _context_block 注入，绕开「Candidate 确认 + 攒 N 条合并画像」慢路径。
+        # 确认流已在上面照常执行（submit_candidate），不绕过用户控制权；旁路失败 swallow，
+        # 开关关闭时只读一次 env 即跳过，后台写入链路与接线前逐字节一致。
+        if extractor is None and _fact_fastpath_enabled():
+            try:
+                from memory import portrait as _portrait
+                _portrait.upsert_fast_facts(db, user_id, turn.get("facts") or [])
+            except Exception:  # noqa: BLE001 - 快速通道永不破坏已落库记忆
+                logger.warning("fact fastpath failed in _do_write", exc_info=True)
         # D-073：后台写入成功后落 checkpoint（USE_CHECKPOINT 默认关→零调用；开→懒建表+save）。
         # 放在事实落库之后、portrait 入队之前；失败 swallow，不影响已落库记忆。
         _maybe_save_checkpoint(db, user_id, message, type, turn, result,

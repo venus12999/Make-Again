@@ -21,7 +21,7 @@ from gateway.client import LLMClient
 from memory import recall, session_context, store, temporal
 from memory import context_compaction as cc
 from memory.async_write import schedule_memory_write
-from memory.facts import facts_for_context
+from memory.facts import facts_for_context, fastpath_enabled
 
 SYSTEM_PROMPT = registry.get('companion.system')
 
@@ -151,6 +151,19 @@ def _context_block(db, user_id: str, message: str, portraits: dict, memories: li
         stable.append(f"[用户画像]\n{_dict_text(portraits['user'])}")
     if portraits.get("object"):
         stable.append(f"[思念对象画像]\n{_dict_text(portraits['object'])}")
+
+    # [半稳定] 事实即时固化快速通道（USE_FACT_FASTPATH，默认关）。
+    # 开关关闭时本段完全不执行，上下文块与接线前逐字节一致；
+    # 开启时把上一轮同步固化的高置信 user/object 事实直接注入，不等 Candidate 确认/画像合并。
+    # 失败 swallow，绝不打断对话；不触碰压缩摘要注入（cc.maybe_compact 仍在原调用点）。
+    if fastpath_enabled():
+        try:
+            from memory.portrait import get_fast_facts
+            fast = get_fast_facts(db, user_id)
+        except Exception:  # noqa: BLE001 - 注入旁路，失败即视为无快速事实
+            fast = []
+        if fast:
+            stable.append("[刚记住的关键事实]\n" + "\n".join(f"- {x}" for x in fast[:5]))
 
     # [半稳定] 相关记忆（USE_MUTE_TOPIC=1 且注入源提供列表时过滤命中话题；无来源列表为空）
     muted = _mute_topics(db, user_id) if _mute_topic_enabled() else []
