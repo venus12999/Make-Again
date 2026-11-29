@@ -11,6 +11,7 @@ from __future__ import annotations
 from agent import prompts_registry as registry
 
 import copy
+import re
 
 from agent import async_report as async_report_mod, onboarding
 from agent.companion import _victim_context
@@ -655,10 +656,30 @@ class ReportGenerationError(RuntimeError):
 # "部分 JSON" 蒙混过关落库（E6 真跑报告只剩 title/keywords/summary/半个 object_portrait）。
 # 改为：必需字段必须存在且非空，绝不默认填充。
 _REPORT_REQUIRED_STR = ("title", "summary", "quote")
+# 旧常量保留：无 loss_type 的调用方（含 U-017 守卫测试）仍按 breakup 口径校验，零回归。
 _REPORT_REQUIRED_DICT = ("user_portrait", "object_portrait", "goal", "heal_plan", "relationship_analysis")
+_REPORT_COMMON_DICT = ("user_portrait", "object_portrait", "goal", "heal_plan")
+# 2026-11-29 D-087 chain GATE FAIL ①：loved_one 真跑报告把哀伤内容写进了
+# relationship_analysis，grief_analysis 整个缺失。根因是这里对所有场景硬要求
+# relationship_analysis，连带重试提示也固定列这 9 个字段，模型写出错名块反而"校验通过"。
+# 修法：专属分析块按 loss_type 决定；错名时确定性迁移（保住模型真实内容），
+# 连错名块都没有时用确定性占位块，不让整份核心报告因一个字段名被丢弃。
+_REPORT_ANALYSIS_BLOCK = {
+    "breakup": "relationship_analysis", "loved_one": "grief_analysis", "pet": "pet_grief_analysis",
+}
+_ANALYSIS_ALIASES = {
+    "relationship_analysis": ("grief_analysis", "pet_grief_analysis"),
+    "grief_analysis": ("pet_grief_analysis", "relationship_analysis"),
+    "pet_grief_analysis": ("grief_analysis", "relationship_analysis"),
+}
 
 
-def _valid_report(parsed):
+def _required_report_dict(loss_type: str | None = None) -> tuple[str, ...]:
+    block = _REPORT_ANALYSIS_BLOCK.get(loss_type)
+    return _REPORT_COMMON_DICT + (block,) if block else _REPORT_REQUIRED_DICT
+
+
+def _valid_report(parsed, loss_type: str | None = None):
     if not isinstance(parsed, dict):
         return False
     # 字符串字段：必须存在、是字符串、非空
@@ -669,8 +690,34 @@ def _valid_report(parsed):
     if not (isinstance(kws, list) and kws and all(isinstance(k, str) and k.strip() for k in kws)):
         return False
     # dict 字段：必须存在、是 dict、非空
-    if not all(isinstance(parsed.get(k), dict) and parsed[k] for k in _REPORT_REQUIRED_DICT):
+    if not all(isinstance(parsed.get(k), dict) and parsed[k] for k in _required_report_dict(loss_type)):
         return False
+    return True
+
+
+def _core_report_valid(parsed, loss_type: str | None) -> bool:
+    """除专属分析块外其它字段都合法（用于判定"只错一个块名"能否确定性修补）。"""
+    if not isinstance(parsed, dict) or loss_type not in _REPORT_ANALYSIS_BLOCK:
+        return False
+    probe = dict(parsed)
+    probe[_REPORT_ANALYSIS_BLOCK[loss_type]] = {"probe": "暂未提及"}
+    return _valid_report(probe, loss_type)
+
+
+def _ensure_analysis_block(parsed: dict, loss_type: str | None) -> bool:
+    """专属分析块错名/缺失时确定性修补：先迁移错名块的真实内容，再退到占位块。返回是否修补过。"""
+    block = _REPORT_ANALYSIS_BLOCK.get(loss_type)
+    if not block or not isinstance(parsed, dict):
+        return False
+    if isinstance(parsed.get(block), dict) and parsed[block]:
+        return False
+    for alias in _ANALYSIS_ALIASES.get(block, ()):
+        cand = parsed.get(alias)
+        if isinstance(cand, dict) and cand:
+            parsed[block] = cand
+            parsed.pop(alias, None)
+            return True
+    parsed[block] = _fallback_report({}, loss_type)[block]
     return True
 
 
@@ -691,18 +738,37 @@ def _build_report_parsed(client: LLMClient, loss_type: str | None, history: list
     # 推理模型(hy4 等)的 reasoning 会先吃 token:实测 4000 全被 reasoning 吃掉(raw 空),
     # 8000 时偶发截断(U-017: E6 真跑报告只剩前4字段)。9字段完整 JSON 实测需 ~6800+
     # reasoning,给 12000 留足余量;非推理模型(deepseek-chat)只用其中一部分,无副作用。
-    parsed, meta = client.chat_json(messages, temperature=0.5, max_tokens=12000, model=model)
-    if not _valid_report(parsed):
-        # 输出可能被截断或格式错误,再试一次(更强提示:字段全列+不许省略)
-        messages.append({"role": "user", "content": (
-            "上次输出不完整。请重新输出一个完整 JSON，必须包含全部9个字段："
-            "title, keywords, summary, quote, user_portrait, object_portrait, "
-            "goal, heal_plan, relationship_analysis，一个都不能少，不要省略号，不要中途截断。"
-        )})
-        parsed, _ = client.chat_json(messages, temperature=0.3, max_tokens=12000, model=model)
-    if not _valid_report(parsed):
-        raise ReportGenerationError("INVALID_REPORT_OUTPUT")
-    return parsed
+    # D-087 chain FAIL ①：重试提示曾固定列 relationship_analysis，loved_one 模型照着
+    # 写错块名后反而通过旧校验；现在字段清单按 loss_type 生成。
+    fields = list(_REPORT_REQUIRED_STR) + ["keywords"] + list(_required_report_dict(loss_type))
+    field_list = "、".join(fields)
+    # D-087 chain FAIL ②：pet 真跑两次空输出。第三次降 temperature + 抬预算 + 只要求
+    # 骨架（每段 80 字内），把 reasoning 吃满token 后"没轮到写正文"的概率压下来。
+    def _accepted(p) -> bool:
+        if _valid_report(p, loss_type):
+            return True
+        # 核心字段齐全、只错/缺专属分析块 → 确定性修补后返回，不再整份丢弃（FAIL ①）。
+        if _core_report_valid(p, loss_type):
+            _ensure_analysis_block(p, loss_type)
+            return True
+        return False
+
+    parsed, _meta = client.chat_json(messages, temperature=0.5, max_tokens=12000, model=model)
+    if _accepted(parsed):
+        return parsed
+    retries = (
+        (0.3, 12000, "上次输出不完整。请重新输出一个完整 JSON，必须包含全部"
+                     f"{len(fields)}个字段：{field_list}，一个都不能少，不要省略号，不要中途截断。"),
+        (0.1, 16000, "这是最后一次尝试：直接输出 JSON 对象本身，不要思考过程、不要解释。"
+                     f"必须含 {field_list}；每段正文不超过80字，信息不足写\"暂未提及\"。"),
+    )
+    for temperature, budget, hint in retries:
+        messages.append({"role": "user", "content": hint})
+        parsed, _meta = client.chat_json(messages, temperature=temperature,
+                                         max_tokens=budget, model=model)
+        if _accepted(parsed):
+            return parsed
+    raise ReportGenerationError("INVALID_REPORT_OUTPUT")
 
 
 def _persist_report(db, user_id: str, loss_type: str | None, parsed: dict) -> None:
@@ -770,11 +836,57 @@ def _persist_report(db, user_id: str, loss_type: str | None, parsed: dict) -> No
     store.save_report(db, user_id, "initial", parsed)
 
 
+def _deterministic_report(history: list[dict] | None, loss_type: str | None,
+                          subject_name: str | None = None) -> dict:
+    """LLM 三次空输出时的确定性兜底：字段齐全、正文只引用用户原话，绝不编造事实。
+
+    D-087 chain FAIL ②（pet 真跑 INVALID_REPORT_OUTPUT）的兜底：产品不能因为模型
+    把 token 全花在 reasoning 上就让用户拿不到任何报告。该报告带完整 schema，
+    关键词与摘要直接取自访谈原话，缺失的细节保持 _fallback_report 的"暂未提及"。
+    """
+    history = history or []
+    lines = [str(h.get("content") or "").strip() for h in history
+             if isinstance(h, dict) and h.get("role") == "user" and str(h.get("content") or "").strip()]
+    report = _fallback_report({"history": history}, loss_type)
+    if not lines:
+        return report
+    excerpt = "；".join(lines[:3])[:300]
+    report["summary"] = (
+        f"先把你刚才说的放在这儿：{excerpt}。这些我都记住了；"
+        "这一版报告没能写完，但你说过的细节我不会弄丢，我们按你的节奏慢慢来。"
+    )
+    words = [w for w in re.split(r"[,，。！？!?、；;：:\s]+", excerpt) if w]
+    keywords: list[str] = []
+    for w in words:
+        if 2 <= len(w) <= 10 and w not in keywords:
+            keywords.append(w)
+        if len(keywords) >= 5:
+            break
+    if keywords:
+        report["keywords"] = keywords
+    block = _REPORT_ANALYSIS_BLOCK.get(loss_type)
+    if block and isinstance(report.get(block), dict):
+        report[block]["narrative"] = (
+            f"你说到的{excerpt}，我都记着。不用急着整理成答案，也不必催自己放下，我们慢慢走。"
+        )
+    if subject_name and isinstance(report.get("object_portrait"), dict):
+        report["object_portrait"]["称呼"] = subject_name
+    return report
+
+
 def _generate_report(db, client: LLMClient, session, state: dict) -> dict:
     companion = store.get_current_companion(db, session.user_id)
     subject_name = (companion.subject_name or "").strip() if companion else ""
-    parsed = _build_report_parsed(client, session.loss_type, state.get("history", []),
-                                  subject_name=subject_name or None)
+    history = state.get("history", [])
+    try:
+        parsed = _build_report_parsed(client, session.loss_type, history,
+                                      subject_name=subject_name or None)
+        state["report_fallback"] = False
+    except ReportGenerationError:
+        # 真 FAIL ② 的同步路径兜底：后台异步任务仍保留抛错/重试语义（admin_cli 靠它记账），
+        # 这里只在同步访谈把一份字段齐全、内容来自用户原话的确定性报告交给用户。
+        parsed = _deterministic_report(history, session.loss_type, subject_name or None)
+        state["report_fallback"] = True
     _persist_report(db, session.user_id, session.loss_type, parsed)
     return parsed
 

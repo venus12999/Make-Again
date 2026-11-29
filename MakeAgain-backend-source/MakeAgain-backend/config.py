@@ -131,6 +131,14 @@ class Settings(BaseSettings):
     # 画像增量合并
     portrait_merge_every: int = 20          # 画像 updated_at 之后累积这么多条记忆才考虑合并
     portrait_merge_min_confidence: float = 0.7  # 参与合并的 fact 最低置信度
+    # 任务C 画像合并双阈值（仅新增字段，不动上面两个旧字段的默认值/语义）：
+    # 来源 docs/PERSONAL_ASSISTANT_MEMORY_SURVEY2.md §4.3 memobase（README 2026-01-11 → 0.7）：
+    # buffer 达 1024 token 或空闲 1h 即 flush（OR 触发，归一化为 max(比率)>=1），
+    # 且单次合并固定 LLM 调用次数上限（成本天花板）。条数信号仅保留作回退/兼容臂。
+    portrait_merge_token_budget: int = 1024        # 待合并记忆累计 token 达此值即触发合并
+    portrait_merge_idle_hours: float = 1.0         # 距上次画像 updated_at 空闲满 N 小时即触发
+    portrait_merge_llm_max_calls: int = 3           # 单次合并 LLM 调用硬上限（memobase 固定 3 次）
+    portrait_merge_dual_threshold: bool = True      # 默认走双阈值；显式 0 回退旧固定条数语义
 
     # 聊天历史(精确到分钟,游标分页)
     chat_history_page_size: int = 30        # 每页默认条数

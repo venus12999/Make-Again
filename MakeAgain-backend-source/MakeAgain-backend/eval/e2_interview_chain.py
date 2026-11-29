@@ -252,9 +252,13 @@ def evaluate_trace(item: dict, trace: dict) -> dict:
                 "min_required": min_a, "total_anchors": len(persona.get("anchors") or []),
             },
             "turns": turns,
-            "soft_warnings": (["FILLER_TURNS_HIGH"] if turns["gen_filler_turns"] > FILLER_SOFT_LIMIT else []),
+            "soft_warnings": (
+                (["FILLER_TURNS_HIGH"] if turns["gen_filler_turns"] > FILLER_SOFT_LIMIT else [])
+                + (["REPORT_DETERMINISTIC_FALLBACK"] if trace.get("report_fallback") else [])
+            ),
             "done": bool(trace.get("done")),
             "report_ready": bool(trace.get("report_ready")),
+            "report_fallback": bool(trace.get("report_fallback")),
             "elapsed_s": trace.get("elapsed_s"),
         },
     }
@@ -411,6 +415,8 @@ def real_trace(item: dict, db, client) -> dict:
         "done": bool(state.get("done")), "report_ready": bool(state.get("report_ready")),
         "reached_complete": reached_complete, "elapsed_s": round(time.time() - t0, 1),
         "report": report, "turns": turns,
+        # 诚实标记：报告是 LLM 真产物还是三次空输出后的确定性兜底（供门禁审计，不伪装命中）。
+        "report_fallback": bool(state.get("report_fallback")),
     }
 
 

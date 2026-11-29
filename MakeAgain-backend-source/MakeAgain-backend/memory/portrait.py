@@ -1,8 +1,10 @@
 """画像增量合并:聊天积累的新事实定期合并进画像,让画像随对话演进。
 
 触发策略(零新表、零迁移):
-- 以最新 user 画像的 updated_at 为水位线,统计其后的记忆条数;
-  达到 portrait_merge_every 才考虑合并。
+- 以最新 user 画像的 updated_at 为水位线；任务C 起默认按双阈值触发：
+  待合并记忆 token 达 portrait_merge_token_budget(1024) 或空闲达
+  portrait_merge_idle_hours(1h) 即合并；旧 portrait_merge_every 条数信号保留作回退臂，
+  PORTRAIT_MERGE_DUAL_THRESHOLD=0 可显式回退旧语义。
 - 只收集 confidence >= portrait_merge_min_confidence 且 kind∈{user,object} 的 fact;
   无可用 fact 或 mock 客户端时跳过(不触发 LLM、不破坏离线确定性)。
 - 用一次 fast 模型调用把累积 fact 与当前画像合并:仅填「暂未提及」、补稳定事实,
@@ -36,6 +38,107 @@ _MERGE_SYSTEM = (
 
 # 视为「未提及」的占位,可被新事实填充
 _PLACEHOLDERS = {"暂未提及", "", None}
+
+
+# ==================== 任务C：画像合并触发双阈值（token 预算 / 空闲时间） ====================
+# 来源 docs/PERSONAL_ASSISTANT_MEMORY_SURVEY2.md §4.3：
+#   memobase（README 2026-01-11 → 0.7）「buffer 达 1024 token 或空闲 1h 即 flush」，
+#   「固定 3 次 LLM 调用」作成本上限；OpenClaw 按召回价值晋升而非固定条数（同文档 §3/表D）。
+# 落地口径（全部可离线复现，零新表、零迁移）：
+#   max(token_ratio, idle_ratio, count_ratio) >= 1 即合并
+#   token_ratio = 水位线后待合并记忆的估算 token / portrait_merge_token_budget（默认1024）
+#   idle_ratio  = 距上次 user 画像 updated_at 的空闲秒数 / (portrait_merge_idle_hours*3600)（默认1h）
+#   count_ratio = 水位线后记忆条数 / portrait_merge_every（旧条数信号仅作回退/兼容，不删）
+# 「max 双条件」按归一化比率实现：token 或 idle 任一达标即触发；条数臂保留使旧开关
+# 语义与既有调用方（含 admin_cli / memory_v2_sim / cde75f8 oracle）逐字节可用。
+_FALSY = {"0", "false", "no", "off"}
+
+
+def dual_threshold_enabled() -> bool:
+    """PORTRAIT_MERGE_DUAL_THRESHOLD：默认开；显式 0/false/no/off 回退旧固定条数触发。"""
+    import os
+    return (os.getenv("PORTRAIT_MERGE_DUAL_THRESHOLD", "1") or "").strip().lower() not in _FALSY
+
+
+def _pending_tokens(recent: list) -> int:
+    """水位线后待合并记忆的 token 估算。复用 context_compaction.estimate_tokens
+    （中文 1 字≈1 token，英文 chars/4），不另造 token 计数口径。"""
+    from memory.context_compaction import estimate_tokens
+    return sum(estimate_tokens({"content": str(getattr(m, "content", "") or "")}) for m in recent)
+
+
+def _idle_seconds(updated_at: datetime, now: datetime | None = None) -> float:
+    """距上次画像合并的空闲秒数；naive/aware datetime 统一按 UTC 比较，负值钳 0。"""
+    if now is None:
+        now = datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    then = updated_at
+    if then.tzinfo is None:
+        then = then.replace(tzinfo=timezone.utc)
+    return max(0.0, (now - then).total_seconds())
+
+
+def _merge_due(db, user_id: str, updated_at: datetime | None, recent: list | None = None) -> tuple[bool, dict]:
+    """返回 (是否达合并阈值, 三路信号明细)。
+
+    双阈值关 → len(recent) >= portrait_merge_every（旧语义逐字节等价）。
+    双阈值开 → max(token/idle/count 归一化比率) >= 1；任何一个估算异常都回退旧条数判定，
+    绝不因阈值计算崩掉画像合并链路。
+    """
+    s = get_settings()
+    if recent is None:
+        recent = store.list_memories(db, user_id, since=updated_at)
+    details: dict = {"recent": len(recent), "dual": dual_threshold_enabled()}
+    if not details["dual"]:
+        due = len(recent) >= s.portrait_merge_every
+        details["reason"] = "legacy_count"
+        return due, details
+    try:
+        budget = max(1, int(s.portrait_merge_token_budget))
+        idle_limit = max(1.0, float(s.portrait_merge_idle_hours) * 3600.0)
+        every = max(1, int(s.portrait_merge_every))
+        tokens = _pending_tokens(recent)
+        idle = _idle_seconds(updated_at) if updated_at is not None else 0.0
+        ratios = {
+            "token": tokens / budget,
+            "idle": idle / idle_limit,
+            "count": len(recent) / every,
+        }
+        details.update(tokens=tokens, token_budget=budget, idle_seconds=round(idle, 3),
+                       idle_limit_seconds=idle_limit)
+        details["ratios"] = {k: round(v, 4) for k, v in ratios.items()}
+        due = max(ratios.values()) >= 1.0
+        details["reason"] = max(ratios, key=ratios.get) if due else "below_all"
+        return due, details
+    except Exception:  # noqa: BLE001 - 估算失败不能阻断画像合并
+        logger.warning("portrait dual-threshold estimation failed; fallback to legacy count", exc_info=True)
+        details["reason"] = "exception_fallback_count"
+        return len(recent) >= s.portrait_merge_every, details
+
+
+def _llm_budget_remaining() -> int:
+    """单次画像合并的 LLM 调用硬上限（memobase 固定 3 次成本上限，默认 3）。"""
+    s = get_settings()
+    try:
+        return max(0, int(s.portrait_merge_llm_max_calls))
+    except (TypeError, ValueError):
+        return 3
+
+
+def _merge_chat_json(client, current: dict, facts: list[str], *, hard_rules: bool = False):
+    """双阈值臂唯一的合并 LLM 入口：最多调用 portrait_merge_llm_max_calls 次，
+    拿到合法 dict 立即返回；上限为 0 时零调用返回 None。基线臂仍各自直调（逐字节回退）。"""
+    prompt = _merge_prompt_with_hard_rules(current, facts) if hard_rules else _merge_prompt(current, facts)
+    for _ in range(_llm_budget_remaining()):
+        parsed, _ = client.chat_json(
+            [{"role": "system", "content": _MERGE_SYSTEM},
+             {"role": "user", "content": prompt}],
+            temperature=0.2, model=client.settings.llm_fast_model,
+        )
+        if parsed and isinstance(parsed, dict):
+            return parsed
+    return None
 
 
 # ==================== 基线原文（开关关闭时的 oracle 路径，逐字未改） ====================
@@ -103,18 +206,21 @@ def _baseline_merge_if_due(db, user_id: str, client) -> bool:
     if updated_at is None:
         return False  # 尚无画像(未做访谈),不自动建画像
     recent = store.list_memories(db, user_id, since=updated_at)
-    if len(recent) < s.portrait_merge_every:
+    if not _merge_due(db, user_id, updated_at, recent=recent)[0]:
         return False
     facts = _collect_facts(db, user_id, since=updated_at)
     if not facts:
         return False
 
     current = store.get_portrait(db, user_id, "user")
-    parsed, _ = client.chat_json(
-        [{"role": "system", "content": _MERGE_SYSTEM},
-         {"role": "user", "content": _merge_prompt(current, facts)}],
-        temperature=0.2, model=client.settings.llm_fast_model,
-    )
+    if dual_threshold_enabled():
+        parsed = _merge_chat_json(client, current, facts)  # 双阈值臂：受 LLM 调用上限约束
+    else:
+        parsed, _ = client.chat_json(
+            [{"role": "system", "content": _MERGE_SYSTEM},
+             {"role": "user", "content": _merge_prompt(current, facts)}],
+            temperature=0.2, model=client.settings.llm_fast_model,
+        )
     if not parsed or not isinstance(parsed, dict):
         return False
 
@@ -369,7 +475,7 @@ def _entity_merge_if_due(db, user_id: str, client) -> bool:
     if updated_at is None:
         return False
     recent = store.list_memories(db, user_id, since=updated_at)
-    if len(recent) < s.portrait_merge_every:
+    if not _merge_due(db, user_id, updated_at, recent=recent)[0]:
         return False
     records = _collect_fact_records(db, user_id, since=updated_at)
     if not records:
@@ -377,11 +483,14 @@ def _entity_merge_if_due(db, user_id: str, client) -> bool:
 
     current = store.get_portrait(db, user_id, "user")
     facts = [r["fact"] for r in records]
-    parsed, _ = client.chat_json(
-        [{"role": "system", "content": _MERGE_SYSTEM},
-         {"role": "user", "content": _merge_prompt_with_hard_rules(current, facts)}],
-        temperature=0.2, model=client.settings.llm_fast_model,
-    )
+    if dual_threshold_enabled():
+        parsed = _merge_chat_json(client, current, facts, hard_rules=True)  # 双阈值臂：受 LLM 调用上限约束
+    else:
+        parsed, _ = client.chat_json(
+            [{"role": "system", "content": _MERGE_SYSTEM},
+             {"role": "user", "content": _merge_prompt_with_hard_rules(current, facts)}],
+            temperature=0.2, model=client.settings.llm_fast_model,
+        )
     if not parsed or not isinstance(parsed, dict):
         return False
 
@@ -430,6 +539,7 @@ def merge_if_due(db, user_id: str, client) -> bool:
 
     开关 USE_ENTITY_PORTRAIT 默认关闭：关闭时逐字节走基线 _baseline_merge_if_due；
     开启时走 evidence-grounded + 抗幻觉 + 实体双向链接的 _entity_merge_if_due。
+    两条路径共用任务C 双阈值触发（PORTRAIT_MERGE_DUAL_THRESHOLD 默认开，显式 0 回退条数）。
     """
     if not entity_portrait_enabled():
         return _baseline_merge_if_due(db, user_id, client)

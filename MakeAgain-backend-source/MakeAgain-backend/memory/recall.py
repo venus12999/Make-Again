@@ -19,6 +19,13 @@ U-013 query-intent 门(开关 USE_QUERY_INTENT,默认关闭):
    开启 → 召回前用确定性规则判 query 是否与记忆相关(见 memory/query_intent.py),
           判为无关(如"今天晚饭吃什么")直接返回 [],不再注入旧记忆。
 
+A · OpenClaw 零 LLM trigger/importance 注入通道(USE_TRIGGER_INJECTION,默认开):
+  写时在 fact 行尾打 <!-- trigger/importance --> + provenance 四分类(见 memory/facts.py);
+  查询时纯词法+确定性哈希向量预过滤,>=0.65 且 importance>=6 才注入,每轮 <=3 条,零 LLM。
+  **无标注的存量 fact 天然不进通道** → 既有召回数字/逐字节 oracle 零变化;
+  显式 USE_TRIGGER_INJECTION=0 → 连判定都不做,关臂逐字节回退。
+  注入项作为带 trigger_injected=True 的条目前置进返回列表,下游按 {"entry": ...} 原样消费。
+
 复制资产(全部经 gh api 实读源码、base64 解码,按行号复制):
   - rrf()                      graphiti `graphiti_core/search/search_utils.py:1551-1566`
   - maximal_marginal_relevance graphiti `graphiti_core/search/search_utils.py:1670-1708`
@@ -39,7 +46,11 @@ from time import time
 from typing import Any, Dict, List, Optional
 
 from config import get_settings
-from memory.facts import facts_text
+from memory.facts import (
+    facts_text,
+    select_trigger_injections,
+    trigger_injection_enabled,
+)
 from memory.store import list_memories
 from memory.models import MemoryEntry
 from memory.vector_index import embed_text, get_index_for
@@ -175,7 +186,13 @@ def _use_query_intent_enabled() -> bool:
 
 
 def recall(db, user_id: str, query: str, top_k: int | None = None, recent_text: str | None = None) -> list[dict]:
-    """对外入口:签名/返回形态不变。开关关闭或融合失败 → 原路径 fallback。"""
+    """对外入口:签名/返回形态不变。原召回路径算完后,零 LLM 通道前置注入(无标注时零变化)。"""
+    core = _recall_core(db, user_id, query, top_k=top_k, recent_text=recent_text)
+    return _trigger_injected_results(core, query, user_id)
+
+
+def _recall_core(db, user_id: str, query: str, top_k: int | None = None, recent_text: str | None = None) -> list[dict]:
+    """原召回主路径逐字节保留(仅函数名从 recall 改为内部别名)。"""
     # U-013:召回前判意图,与记忆无关直接短路。纯函数判定,不读 DB/user_id,不越权。
     # 开关关闭时这段代码只做一次 os.getenv,其余逐字节走原路径。
     if _use_query_intent_enabled():
@@ -195,6 +212,76 @@ def recall(db, user_id: str, query: str, top_k: int | None = None, recent_text: 
     except Exception as exc:
         logger.warning("recall fusion failed, fallback to legacy path: %s", exc)
         return _recall_legacy(db, user_id, query, top_k=top_k, recent_text=recent_text)
+
+
+# ---------------------------------------------------------------------------
+# A · OpenClaw 零 LLM trigger 注入通道（facts.py 提供全部纯函数，这里只做接线）
+# ---------------------------------------------------------------------------
+class _TriggerFactEntry:
+    """注入项的轻量 entry：只实现下游 `{"entry": ...}` 消费用到的属性，不碰 ORM/DB。"""
+
+    __slots__ = ("id", "content", "summary", "facts", "ts", "importance", "companion_id", "user_id")
+
+    def __init__(self, sel: dict, user_id: str, ts, idx: int):
+        import zlib
+        text = sel["text"]
+        self.id = "trigger-" + str(zlib.crc32((str(user_id) + "|" + text).encode("utf-8"))) + f"-{idx}"
+        self.content = text
+        self.summary = ""
+        self.facts = []
+        self.ts = ts
+        self.importance = float(sel["importance"])
+        self.companion_id = None
+        self.user_id = user_id
+
+
+def trigger_inject(query, facts, *, threshold=None, min_importance=None, max_n=None) -> list[str]:
+    """零 LLM 注入通道的可直调入口：返回本轮隐藏块文本行；关臂恒为空（零调用）。"""
+    if not trigger_injection_enabled():
+        return []
+    kw = {}
+    if threshold is not None:
+        kw["threshold"] = threshold
+    if min_importance is not None:
+        kw["min_importance"] = min_importance
+    if max_n is not None:
+        kw["max_n"] = max_n
+    return [s["text"] for s in select_trigger_injections(query, facts, **kw)]
+
+
+def _trigger_injected_results(core_results: list[dict], query: str, user_id: str) -> list[dict]:
+    """把 trigger 命中的 fact 作为 <=3 条隐藏块前置；任何异常都不打断原召回。"""
+    if not trigger_injection_enabled() or not core_results:
+        return core_results
+    try:
+        # query-intent 判无关的 query 不注入（与 U-013 口径一致）
+        if _use_query_intent_enabled():
+            from memory.query_intent import is_memory_irrelevant
+            if is_memory_irrelevant(query):
+                return core_results
+        facts: list = []
+        for r in core_results:
+            entry = r.get("entry") if isinstance(r, dict) else None
+            fs = getattr(entry, "facts", None)
+            if isinstance(fs, list):
+                facts.extend(fs)
+        if not facts:
+            return core_results
+        selected = select_trigger_injections(query, facts)
+        if not selected:
+            return core_results
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        injected = [{
+            "entry": _TriggerFactEntry(s, user_id, now, i),
+            "score": s["score"],
+            "recency": 1.0,
+            "relevance": s["score"],
+            "trigger_injected": True,
+        } for i, s in enumerate(selected)]
+        return injected + core_results
+    except Exception as exc:
+        logger.warning("trigger injection failed, fallback to core recall: %s", exc)
+        return core_results
 
 
 # ---------------------------------------------------------------------------
